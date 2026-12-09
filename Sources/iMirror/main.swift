@@ -19,6 +19,10 @@ import os
 /// field reports (black mirror on a user's Mac) undiagnosable without a debugger.
 let mirrorLog = Logger(subsystem: "com.local.imirror", category: "capture")
 
+/// Launched by Warp's embedded iMirror panel: no window, no Dock icon, and the
+/// process exits when nothing talks to the embed server for a minute.
+let embedMode = CommandLine.arguments.contains("--embed")
+
 /// Shared ease-out curve for the app's micro-animations (strong deceleration).
 let iMirrorEaseOut = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
 
@@ -97,6 +101,8 @@ final class PreviewView: NSView {
     }
 
     func setCaptureSession(_ session: AVCaptureSession?) { captureLayer.session = session }
+
+    var isShowingCapture: Bool { !captureLayer.isHidden }
 
     var captureVideoRect: CGRect? {
         guard !captureLayer.isHidden else { return nil }
@@ -421,6 +427,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// surface a terminal state instead of restarting forever.
     private var mjpegEscalationCount = 0
 
+    // Embed API (see EmbedServer). `embedWatchdog` only runs for `--embed` launches
+    // until the embedding client asks for the window.
+    private let embedFrames = EmbedFrameStore()
+    private let embedWatchdog = EmbedIdleWatchdog(now: ProcessInfo.processInfo.systemUptime)
+    private var embedServer: EmbedServer?
+    private var embedToken: String?
+    private var embedWatchdogTimer: Timer?
+    private var embedActivity: NSObjectProtocol?
+    private var signalSources: [DispatchSourceSignal] = []
+
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -476,11 +492,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             }
         }
         applyControlMode()
+        startEmbedServer()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopEmbedServer()
         automationEnabled = false
         wiredControl.reset()
         automationCallbacks.invalidate()
@@ -641,7 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
 
-        window.makeKeyAndOrderFront(nil)
+        if !embedMode { window.makeKeyAndOrderFront(nil) }
         window.makeFirstResponder(previewView)
     }
 
@@ -819,11 +837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private func wireInput() {
         previewView.onTap = { [weak self] viewPoint in
             guard let self, self.controlEnabled, let p = self.devicePoint(fromViewPoint: viewPoint) else { return }
-            if let size = self.wiredInputSize {
-                self.sendWired([["tap"] + CoreDeviceControl.pointArguments(p, size: size)])
-            } else if self.automationEnabled {
-                self.wda?.tap(at: p)
-            }
+            self.sendTap(at: p)
             self.previewView.flashTap(at: viewPoint)   // local acknowledgment
         }
         previewView.onDrag = { [weak self] viewPath, flick in
@@ -835,35 +849,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         }
         previewView.onScroll = { [weak self] viewPoint, viewDelta in
             guard let self, self.controlEnabled,
-                  let size = self.inputSize,
                   let start = self.devicePoint(fromViewPoint: viewPoint) else { return }
             guard let frameSize = self.previewView.lastFrameSize else { return }
             let videoRect = self.previewView.captureVideoRect
                 ?? self.displayedImageRect(in: self.previewView.bounds, imageSize: frameSize)
             guard videoRect.width > 1, videoRect.height > 1 else { return }
-            // Scale view-space scroll distance into device points and send one fast
-            // swipe. Since the phone can't add inertia, `gain` amplifies the swipe
-            // length so a small trackpad push still travels a useful distance — it
-            // stacks on the view→device scale (~2.4x) and is live-tunable via the
-            // UserDefaults key "imirror.scrollGain".
-            let gain = Swift.max(0.2, UserDefaults.standard.object(forKey: "imirror.scrollGain") as? Double ?? 3.5)
-            // viewDelta normalised: dy>0 = finger up = device pointer moves up (y down).
-            var end = CGPoint(x: start.x + viewDelta.dx * gain * (size.width / videoRect.width),
-                              y: start.y - viewDelta.dy * gain * (size.height / videoRect.height))
-            end.x = Swift.min(Swift.max(end.x, 0), size.width)
-            end.y = Swift.min(Swift.max(end.y, 0), size.height)
-            let moved = ((end.x - start.x) * (end.x - start.x)
-                       + (end.y - start.y) * (end.y - start.y)).squareRoot()
-            guard moved >= 20 else { return }          // skip imperceptible swipes
-            self.sendDrag([start, end], flick: true)
+            self.sendScroll(from: start, fraction: CGVector(dx: viewDelta.dx / videoRect.width,
+                                                            dy: viewDelta.dy / videoRect.height))
         }
         previewView.onType = { [weak self] text in
             guard let self, self.controlEnabled else { return }
-            if self.controlMode == .wired {
-                self.sendWired(CoreDeviceControl.typing(text))
-            } else {
-                self.wda?.typeText(text)
-            }
+            self.sendText(text)
+        }
+    }
+
+    private func sendTap(at p: CGPoint) {
+        if let size = wiredInputSize {
+            sendWired([["tap"] + CoreDeviceControl.pointArguments(p, size: size)])
+        } else if automationEnabled {
+            wda?.tap(at: p)
+        }
+    }
+
+    /// One fast swipe from `start` (device points). `fraction` is the finger travel as
+    /// a share of the displayed frame; dy>0 = finger up = device pointer moves up.
+    private func sendScroll(from start: CGPoint, fraction: CGVector) {
+        guard let size = inputSize else { return }
+        // Since the phone can't add inertia, `gain` amplifies the swipe length so a
+        // small trackpad push still travels a useful distance — it stacks on the
+        // view→device scale (~2.4x) and is live-tunable via the UserDefaults key
+        // "imirror.scrollGain".
+        let gain = Swift.max(0.2, UserDefaults.standard.object(forKey: "imirror.scrollGain") as? Double ?? 3.5)
+        var end = CGPoint(x: start.x + fraction.dx * gain * size.width,
+                          y: start.y - fraction.dy * gain * size.height)
+        end.x = Swift.min(Swift.max(end.x, 0), size.width)
+        end.y = Swift.min(Swift.max(end.y, 0), size.height)
+        let moved = ((end.x - start.x) * (end.x - start.x)
+                   + (end.y - start.y) * (end.y - start.y)).squareRoot()
+        guard moved >= 20 else { return }          // skip imperceptible swipes
+        sendDrag([start, end], flick: true)
+    }
+
+    private func sendText(_ text: String) {
+        if controlMode == .wired {
+            sendWired(CoreDeviceControl.typing(text))
+        } else {
+            wda?.typeText(text)
         }
     }
 
@@ -911,19 +942,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// latest MJPEG frame within the view handles letterboxing + orientation;
     /// mapToDevice (in iMirrorCore) does the normalize + y-flip and is unit-tested.
     private func devicePoint(fromViewPoint p: CGPoint) -> CGPoint? {
-        guard let size = inputSize, let frameSize = previewView.lastFrameSize else { return nil }
-        let videoRect: CGRect
-        if let captureRect = previewView.captureVideoRect {
-            // USB video can contain padding and non-square pixel metadata. Let
-            // AVFoundation account for that instead of comparing encoded pixels
-            // to WDA points. Still reject an out-of-date rotation.
-            guard (frameSize.width > frameSize.height) == (size.width > size.height) else { return nil }
-            videoRect = captureRect
-        } else {
-            guard displayShapesMatch(frame: frameSize, logical: size) else { return nil }
-            videoRect = displayedImageRect(in: previewView.bounds, imageSize: frameSize)
-        }
+        guard let size = inputSize, let frameSize = previewView.lastFrameSize,
+              frameMatchesInput(frameSize, size) else { return nil }
+        // USB video can contain padding and non-square pixel metadata, so let
+        // AVFoundation account for it instead of comparing encoded pixels to WDA
+        // points.
+        let videoRect = previewView.captureVideoRect
+            ?? displayedImageRect(in: previewView.bounds, imageSize: frameSize)
         return mapToDevice(viewPoint: p, videoRect: videoRect, deviceSize: size)
+    }
+
+    /// Map a point normalized to the frame (0...1, y-down) to a device point.
+    private func devicePoint(fromNormalized n: (x: Double, y: Double)) -> CGPoint? {
+        guard let size = inputSize, let frameSize = previewView.lastFrameSize,
+              frameMatchesInput(frameSize, size) else { return nil }
+        return CGPoint(x: n.x * size.width, y: n.y * size.height)
+    }
+
+    /// Reject frames from before a rotation or display change.
+    private func frameMatchesInput(_ frame: CGSize, _ logical: CGSize) -> Bool {
+        if previewView.isShowingCapture {
+            return (frame.width > frame.height) == (logical.width > logical.height)
+        }
+        return displayShapesMatch(frame: frame, logical: logical)
     }
 
     // MARK: WDA health monitor (auto-connect + auto-reconnect)
@@ -1140,6 +1181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             guard case .frame(let size) = update else {
                 guard case .unavailable(let reason) = update else { return }
                 self.previewView.clearFrame()
+                self.embedFrames.clear()
                 self.mirroring = false
                 self.screenshotItem?.isEnabled = false
                 self.updateRunnerStatusLabel()
@@ -1180,6 +1222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             }
         }
         capture.onFrame = { deliverUSB(.frame($0)) }
+        capture.onPixelBuffer = { [embedFrames] in embedFrames.submit(pixelBuffer: $0) }
         capture.onUnavailable = { deliverUSB(.unavailable($0)) }
         capture.start()
         startMJPEGVideo() // keeps a preview available during USB discovery
@@ -1197,6 +1240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 self.updateHealthDot()
                 self.lastFrame = nil
                 self.previewView.clearFrame()
+                self.embedFrames.clear()
                 self.updateRunnerStatusLabel()
                 self.screenshotItem?.isEnabled = false
                 self.setEmptyState(hidden: false)
@@ -1214,6 +1258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             self.chainRecovery.reset()
             let wasMirroring = self.mirroring
             self.lastFrame = cg
+            self.embedFrames.submit(image: cg)
             if !wasMirroring { self.updateRunnerStatusLabel() }
             self.screenshotItem?.isEnabled = true
             let previousSize = self.previewView.lastFrameSize
@@ -1498,6 +1543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 usbCapture = nil
                 previewView.setCaptureSession(nil)
                 previewView.clearFrame()
+                embedFrames.clear()
                 screenshotItem?.isEnabled = false
                 mirroring = false
             }
@@ -1513,6 +1559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             lastFrame = nil
             if usbCapture?.hasFrame != true {
                 previewView.clearFrame()
+                embedFrames.clear()
                 mirroring = false
                 screenshotItem?.isEnabled = false
                 emptyStateTitle.stringValue = "Waiting for USB video"
@@ -1957,11 +2004,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 }
 
+// MARK: - Embed API
+
+extension AppDelegate: EmbedBackend {
+    fileprivate func startEmbedServer() {
+        guard let token = EmbedAuth.generateToken() else {
+            mirrorLog.error("embed: could not generate a token; embed API disabled")
+            return
+        }
+        embedToken = token
+        if embedMode {
+            // A windowless accessory app is an App Nap candidate; keep capture and the
+            // server responsive while a client is embedding us.
+            embedActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Serving embedded iPhone mirror")
+            embedWatchdog.start(at: ProcessInfo.processInfo.systemUptime)
+            let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+                guard let self, self.embedWatchdog.isExpired(at: ProcessInfo.processInfo.systemUptime) else { return }
+                mirrorLog.info("embed: idle for \(EmbedLimits.idleTimeout, privacy: .public)s, quitting")
+                NSApp.terminate(nil)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            embedWatchdogTimer = timer
+        }
+        let server = EmbedServer(token: token, frames: embedFrames, watchdog: embedWatchdog, backend: self)
+        server.onReady = { port in
+            let info = EmbedDiscovery(port: Int(port), token: token, pid: getpid())
+            do { try EmbedDiscoveryFile.write(info, in: EmbedDiscoveryFile.defaultDirectory) }
+            catch { mirrorLog.error("embed: could not write embed.json: \(error.localizedDescription, privacy: .public)") }
+        }
+        embedServer = server
+        server.start()
+        // Quit through NSApp.terminate so embed.json is removed on a plain kill too.
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    fileprivate func stopEmbedServer() {
+        embedWatchdogTimer?.invalidate()
+        embedWatchdogTimer = nil
+        embedServer?.stop()
+        embedServer = nil
+        EmbedDiscoveryFile.remove(in: EmbedDiscoveryFile.defaultDirectory, ifOwnedBy: getpid())
+    }
+
+    private var embedControlReady: Bool {
+        if controlMode == .wired { return wiredReady }
+        return automationEnabled && health == .connected && wda?.deviceSize != nil
+            && previewView.lastFrameSize != nil
+    }
+
+    func embedStatus(completion: @escaping (EmbedStatus) -> Void) {
+        DispatchQueue.main.async { [self] in
+            let info = embedFrames.info
+            let path = controlMode == .wired ? (CoreDeviceControl.supported ? "coredevice" : "none") : "wda"
+            completion(EmbedStatus(connected: info != nil, width: info?.width ?? 0, height: info?.height ?? 0,
+                                   control: path, controlReady: embedControlReady,
+                                   frameSeq: info?.seq ?? 0))
+        }
+    }
+
+    /// Runs on the same send paths as the preview's mouse/keyboard handlers. The
+    /// Control switch only arms the preview's own events, so it is not required here;
+    /// the path just has to be ready.
+    func embedInput(_ input: EmbedInput, completion: @escaping (EmbedInputResult) -> Void) {
+        DispatchQueue.main.async { [self] in
+            guard embedControlReady else { completion(.controlNotReady); return }
+            switch input {
+            case .tap(let x, let y):
+                guard let p = devicePoint(fromNormalized: (x, y)) else { completion(.geometryNotReady); return }
+                sendTap(at: p)
+            case .drag(let points, _, let flick):
+                let path = downsample(points.compactMap { devicePoint(fromNormalized: $0) }, max: 24)
+                guard path.count == min(points.count, 24) else { completion(.geometryNotReady); return }
+                sendDrag(path, flick: flick)
+            case .scroll(let x, let y, let dx, let dy):
+                guard let start = devicePoint(fromNormalized: (x, y)) else { completion(.geometryNotReady); return }
+                sendScroll(from: start, fraction: CGVector(dx: dx, dy: dy))
+            case .text(let text):
+                sendText(text)
+            case .home:
+                pressHome()
+            }
+            completion(.ok)
+        }
+    }
+
+    func embedSetActive(_ active: Bool, completion: @escaping () -> Void) {
+        DispatchQueue.main.async { [self] in
+            if active {
+                window.orderOut(nil)
+                NSApp.setActivationPolicy(.accessory)
+                if embedMode { embedWatchdog.start(at: ProcessInfo.processInfo.systemUptime) }
+            } else {
+                embedWatchdog.stop()
+                NSApp.setActivationPolicy(.regular)
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            completion()
+        }
+    }
+}
+
 // MARK: - Entry point
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
-app.activate(ignoringOtherApps: true)
+app.setActivationPolicy(embedMode ? .accessory : .regular)
+if !embedMode { app.activate(ignoringOtherApps: true) }
 app.run()

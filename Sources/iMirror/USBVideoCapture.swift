@@ -14,6 +14,8 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     let session = AVCaptureSession()
     var onFrame: ((CGSize) -> Void)?
     var onUnavailable: ((String) -> Void)?
+    /// Every delivered frame, on the capture queue. Consumers must only retain it.
+    var onPixelBuffer: ((CVPixelBuffer) -> Void)?
 
     private let queue = DispatchQueue(label: "imirror.usb.capture", qos: .userInitiated)
     private let frames = USBVideoFrames()
@@ -176,6 +178,7 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         guard running, let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         frames.receive(image, at: now)
+        onPixelBuffer?(image)
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         if size != notifiedSize || now - lastNotification >= 0.1 || announcedUnavailable {
             notifiedSize = size
