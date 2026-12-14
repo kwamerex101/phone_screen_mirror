@@ -462,3 +462,302 @@ def test_parse_uiautomator_rejects_malformed(bad):
     with pytest.raises(ab.AndroidError) as ei:
         ab.parse_uiautomator_xml(bad)
     assert ei.value.kind == "validation"
+
+
+# ---- device operations ----
+
+def adb_at(replies=None):
+    return make_adb(replies or {}, "SER1")
+
+
+def test_tap_argv():
+    adb, r = adb_at()
+    adb.tap(540.4, 1199.6)
+    assert r.calls == [["/adb", "-s", "SER1", "shell", "input tap 540 1200"]]
+
+
+def test_swipe_argv():
+    adb, r = adb_at()
+    adb.swipe(100.2, 900.7, 100.0, 300.4, 350)
+    assert r.calls == [["/adb", "-s", "SER1", "shell", "input swipe 100 901 100 300 350"]]
+
+
+@pytest.mark.parametrize("name,code", [
+    ("home", 3), ("back", 4), ("volumeUp", 24), ("volumeDown", 25),
+    ("power", 26), ("enter", 66), ("appSwitch", 187)])
+def test_keyevent_names(name, code):
+    adb, r = adb_at()
+    adb.keyevent(name)
+    assert r.calls == [["/adb", "-s", "SER1", "shell", f"input keyevent {code}"]]
+
+
+def test_keyevent_unknown():
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.keyevent("menu")
+    assert ei.value.kind == "validation"
+    assert "home" in str(ei.value) and "appSwitch" in str(ei.value)
+    assert r.calls == []
+
+
+def test_input_text_spaces():
+    adb, r = adb_at()
+    adb.input_text("hello world")
+    assert r.calls == [["/adb", "-s", "SER1", "shell", "input text hello%sworld"]]
+
+
+def test_input_text_hostile():
+    adb, r = adb_at()
+    adb.input_text("a;b$(c)'d")
+    argv = r.calls[0]
+    assert argv[:4] == ["/adb", "-s", "SER1", "shell"]
+    assert shlex.split(argv[4]) == ["input", "text", "a;b$(c)'d"]
+
+
+@pytest.mark.parametrize("bad", ["café", "line\nbreak", "tab\there", "", "\x7f"])
+def test_input_text_rejects_unicode_control_and_empty(bad):
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.input_text(bad)
+    assert ei.value.kind == "validation"
+    assert r.calls == []
+
+
+def test_input_text_unicode_message_mentions_later_phase():
+    with pytest.raises(ab.AndroidError, match="later phase"):
+        ab.Adb.escape_input_text("café")
+
+
+def test_launch_validates_package():
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.launch("x; reboot")
+    assert ei.value.kind == "validation"
+    assert r.calls == []
+
+
+def test_launch_argv():
+    adb, r = adb_at()
+    adb.launch("com.android.settings")
+    assert r.calls == [["/adb", "-s", "SER1", "shell",
+                        "monkey -p com.android.settings -c android.intent.category.LAUNCHER 1"]]
+
+
+def test_force_stop_argv():
+    adb, r = adb_at()
+    adb.force_stop("com.android.settings")
+    assert r.calls == [["/adb", "-s", "SER1", "shell", "am force-stop com.android.settings"]]
+    with pytest.raises(ab.AndroidError):
+        adb.force_stop("bad pkg")
+
+
+class ScriptRunner:
+    """Per-call scripted replies: each entry is (substring, bytes or exception)."""
+
+    def __init__(self, script):
+        self.script = script
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, timeout):
+        self.calls.append(argv)
+        joined = " ".join(argv)
+        for key, out in self.script:
+            if key in joined:
+                if isinstance(out, Exception):
+                    raise out
+                return out
+        return b""
+
+
+def _state(script, pkg="com.android.settings"):
+    r = ScriptRunner(script)
+    return ab.Adb("/adb", r, "SER1").app_state(pkg), r
+
+
+def test_app_state_matrix():
+    pkg = "com.android.settings"
+    focus = fixture_text("dumpsys_window_focus.txt").encode()
+    installed = (f"pm path {pkg}", b"package:/data/app/base.apk\n")
+    running = (f"pidof {pkg}", b"1234\n")
+    assert _state([installed, running, ("dumpsys window", focus)])[0] == "foreground"
+    other = b"  mCurrentFocus=Window{1 u0 com.other.app/com.other.app.Main}\n"
+    assert _state([installed, running, ("dumpsys window", other)])[0] == "background"
+    assert _state([installed, running])[0] == "background"
+    assert _state([installed, (f"pidof {pkg}", b"")])[0] == "not-running"
+    assert _state([installed,
+                   (f"pidof {pkg}", ab.AndroidError("exit 1", kind="validation"))])[0] == "not-running"
+    assert _state([(f"pm path {pkg}", b"")])[0] == "not-installed"
+    assert _state([(f"pm path {pkg}", ab.AndroidError("exit 1", kind="validation"))])[0] == "not-installed"
+
+
+def test_app_state_propagates_unreachable_and_timeout():
+    pkg = "com.android.settings"
+    for kind in ("unreachable", "timeout"):
+        err = ab.AndroidError("boom", kind=kind)
+        with pytest.raises(ab.AndroidError) as ei:
+            _state([(f"pm path {pkg}", err)])
+        assert ei.value.kind == kind
+        with pytest.raises(ab.AndroidError) as ei:
+            _state([(f"pm path {pkg}", b"package:/x\n"), (f"pidof {pkg}", err)])
+        assert ei.value.kind == kind
+
+
+def test_app_state_validates_package():
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError):
+        adb.app_state("nope")
+    assert r.calls == []
+
+
+def test_open_url_argv():
+    adb, r = adb_at()
+    adb.open_url("myapp://item/42?x=1&y=2")
+    argv = r.calls[0]
+    assert argv[:4] == ["/adb", "-s", "SER1", "shell"]
+    assert shlex.split(argv[4]) == ["am", "start", "-a", "android.intent.action.VIEW",
+                                    "-d", "myapp://item/42?x=1&y=2"]
+
+
+@pytest.mark.parametrize("bad", ["", "http://a b", "http://a\tb", "x" * 2001])
+def test_open_url_rejects_bad_urls(bad):
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.open_url(bad)
+    assert ei.value.kind == "validation"
+    assert r.calls == []
+
+
+def test_open_url_rejects_spaces():
+    adb, _ = adb_at()
+    with pytest.raises(ab.AndroidError):
+        adb.open_url("https://example.com/a b")
+
+
+def test_install_requires_apk(tmp_path):
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.install(str(tmp_path / "missing.apk"))
+    assert ei.value.kind == "validation"
+    ipa = tmp_path / "app.ipa"
+    ipa.write_bytes(b"x")
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.install(str(ipa))
+    assert ei.value.kind == "validation"
+    assert r.calls == []
+
+
+def test_install_argv(tmp_path):
+    apk = tmp_path / "App.APK"
+    apk.write_bytes(b"x")
+    adb, r = adb_at()
+    adb.install(str(apk))
+    assert r.calls == [["/adb", "-s", "SER1", "install", "-r", str(apk)]]
+
+
+def test_set_orientation_landscape_argv():
+    adb, r = adb_at()
+    adb.set_orientation("LANDSCAPE")
+    assert r.calls == [
+        ["/adb", "-s", "SER1", "shell", "settings put system accelerometer_rotation 0"],
+        ["/adb", "-s", "SER1", "shell", "settings put system user_rotation 1"],
+    ]
+
+
+def test_set_orientation_portrait_argv():
+    adb, r = adb_at()
+    adb.set_orientation("PORTRAIT")
+    assert [c[4] for c in r.calls] == [
+        "settings put system accelerometer_rotation 0",
+        "settings put system user_rotation 0"]
+
+
+def test_set_orientation_auto():
+    adb, r = adb_at()
+    adb.set_orientation("AUTO")
+    assert r.calls == [
+        ["/adb", "-s", "SER1", "shell", "settings put system accelerometer_rotation 1"]]
+
+
+def test_set_orientation_invalid():
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.set_orientation("SIDEWAYS")
+    assert ei.value.kind == "validation"
+    assert r.calls == []
+
+
+IDLE_ERR = b"ERROR: could not get idle state.\n"
+DUMP_CMD = "uiautomator dump /data/local/tmp/imirror_dump.xml"
+
+
+def test_dump_tree_retries_once_then_errors():
+    r = ScriptRunner([("uiautomator", IDLE_ERR)])
+    adb = ab.Adb("/adb", r, "SER1")
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.dump_tree_xml()
+    assert ei.value.kind == "timeout"
+    assert "animations" in str(ei.value)
+    dumps = [c for c in r.calls if DUMP_CMD in c[4]]
+    assert len(dumps) == 2
+    removals = [c for c in r.calls if c[4] == "rm -f /data/local/tmp/imirror_dump.xml"]
+    assert len(removals) == 2
+
+
+def test_dump_tree_second_attempt_succeeds():
+    xml = fixture_text("ui_list.xml")
+
+    class Seq(ScriptRunner):
+        def __call__(self, argv, timeout):
+            self.calls.append(argv)
+            cmd = argv[4]
+            if cmd.startswith("uiautomator"):
+                n = sum(1 for c in self.calls if c[4].startswith("uiautomator"))
+                return IDLE_ERR if n == 1 else b"UI hierarchy dumped to: x\n"
+            if cmd.startswith("cat"):
+                return xml.encode()
+            return b""
+
+    r = Seq([])
+    assert ab.Adb("/adb", r, "SER1").dump_tree_xml() == xml
+    assert [c[3:] for c in r.calls if c[3] == "exec-out"] == [
+        ["exec-out", "cat /data/local/tmp/imirror_dump.xml"]]
+    assert sum(1 for c in r.calls if c[4].startswith("rm")) == 2
+
+
+def test_dump_tree_cleans_up_when_dump_raises_unreachable():
+    err = ab.AndroidError("gone", kind="unreachable")
+    r = ScriptRunner([("uiautomator", err)])
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", r, "SER1").dump_tree_xml()
+    assert ei.value.kind == "unreachable"
+    assert any(c[4].startswith("rm -f") for c in r.calls)
+
+
+def test_dump_tree_cleanup_failure_does_not_mask_result():
+    xml = fixture_text("ui_list.xml")
+    r = ScriptRunner([("rm -f", ab.AndroidError("x", kind="validation")),
+                      ("cat", xml.encode())])
+    assert ab.Adb("/adb", r, "SER1").dump_tree_xml() == xml
+
+
+def test_screenshot_uses_exec_out():
+    png = b"\x89PNG\r\n\x1a\nDATA"
+    adb, r = adb_at({"screencap": png})
+    assert adb.screenshot_png() == png
+    assert r.calls == [["/adb", "-s", "SER1", "exec-out", "screencap -p"]]
+
+
+def test_screen_size_combines_wm_and_rotation():
+    adb, r = adb_at({
+        "wm size": fixture_text("wm_size.txt").encode(),
+        "dumpsys display": fixture_text("dumpsys_display_landscape.txt").encode()})
+    w, h = ab.parse_wm_size(fixture_text("wm_size.txt"))
+    assert adb.screen_size() == (h, w)
+    assert adb.rotation() in (1, 3)
+
+
+def test_device_info_one_getprop_call():
+    adb, r = adb_at({"getprop": fixture_text("getprop.txt").encode()})
+    assert adb.device_info() == {
+        "model": "SM-A546E", "manufacturer": "samsung", "android": "17", "sdk": "37"}
+    assert r.calls == [["/adb", "-s", "SER1", "shell", "getprop"]]

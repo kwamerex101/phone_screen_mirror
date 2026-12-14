@@ -28,6 +28,9 @@ TIMEOUT_PROBE = 5
 TIMEOUT_INTERACT = 15
 TIMEOUT_TREE = 30
 
+_DUMP_PATH = "/data/local/tmp/imirror_dump.xml"
+_MAX_URL_LEN = 2000
+
 _KINDS = frozenset({"validation", "not_found", "unreachable", "timeout", "unsupported"})
 
 FIXED_ADB_PATHS: tuple[str, ...] = (
@@ -204,6 +207,161 @@ class Adb:
 
     def exec_out(self, *args: str, timeout: float) -> bytes:
         return self._device_cmd("exec-out", args, timeout)
+
+    # ---- device operations -------------------------------------------------
+
+    KEYCODES: dict[str, int] = {
+        "home": 3, "back": 4, "volumeUp": 24, "volumeDown": 25,
+        "power": 26, "enter": 66, "appSwitch": 187,
+    }
+
+    def device_info(self) -> dict[str, str | None]:
+        """Model, manufacturer, Android release and SDK level from one getprop call."""
+        props = parse_getprop(
+            self.shell("getprop", timeout=TIMEOUT_PROBE).decode("utf-8", "replace"))
+        return {
+            "model": props.get("ro.product.model"),
+            "manufacturer": props.get("ro.product.manufacturer"),
+            "android": props.get("ro.build.version.release"),
+            "sdk": props.get("ro.build.version.sdk"),
+        }
+
+    def rotation(self) -> int:
+        out = self.shell("dumpsys", "display", timeout=TIMEOUT_PROBE)
+        return parse_rotation(out.decode("utf-8", "replace"))
+
+    def screen_size(self) -> tuple[int, int]:
+        """Screen (width, height) in pixels, as the user currently sees it."""
+        out = self.shell("wm", "size", timeout=TIMEOUT_PROBE).decode("utf-8", "replace")
+        return oriented_size(parse_wm_size(out), self.rotation())
+
+    def screenshot_png(self) -> bytes:
+        return self.exec_out("screencap", "-p", timeout=TIMEOUT_TREE)
+
+    def dump_tree_xml(self) -> str:
+        """Dump the UI hierarchy via uiautomator, retrying once on an idle-state failure."""
+        for _ in range(2):
+            xml = ""
+            try:
+                dumped = self.shell("uiautomator", "dump", _DUMP_PATH,
+                                    timeout=TIMEOUT_TREE).decode("utf-8", "replace")
+                if "could not get idle state" not in dumped:
+                    xml = self.exec_out("cat", _DUMP_PATH,
+                                        timeout=TIMEOUT_TREE).decode("utf-8", "replace")
+            except AndroidError as e:
+                # A non-zero exit from the dump or cat is a failed attempt, not fatal.
+                if e.kind != "validation":
+                    raise
+            finally:
+                try:
+                    self.shell("rm", "-f", _DUMP_PATH, timeout=TIMEOUT_INTERACT)
+                except AndroidError:
+                    pass  # best-effort cleanup must not mask the real result
+            if "<hierarchy" in xml and "could not get idle state" not in xml:
+                return xml
+        raise AndroidError(
+            "uiautomator could not read the screen (device never went idle). Turn off "
+            "animations in Developer options (Window, Transition and Animator duration "
+            "scale) and try again.", kind="timeout")
+
+    def tap(self, x: float, y: float) -> None:
+        self.shell("input", "tap", str(round(x)), str(round(y)), timeout=TIMEOUT_INTERACT)
+
+    def swipe(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int) -> None:
+        self.shell("input", "swipe", str(round(x1)), str(round(y1)), str(round(x2)),
+                   str(round(y2)), str(round(duration_ms)), timeout=TIMEOUT_INTERACT)
+
+    def keyevent(self, name: str) -> None:
+        code = self.KEYCODES.get(name)
+        if code is None:
+            raise AndroidError(
+                f"Unknown key {name!r}; allowed: {', '.join(self.KEYCODES)}.",
+                kind="validation")
+        self.shell("input", "keyevent", str(code), timeout=TIMEOUT_INTERACT)
+
+    @staticmethod
+    def escape_input_text(text: str) -> str:
+        """Prepare text for `input text`: ASCII only, spaces become %s.
+
+        The result is quoted by `Adb.shell`, so no shell escaping happens here.
+        """
+        if not text:
+            raise AndroidError("Text to type must not be empty.", kind="validation")
+        for ch in text:
+            if ord(ch) < 32 or ord(ch) > 126:
+                raise AndroidError(
+                    "Only printable ASCII can be typed on Android for now; Unicode typing "
+                    "arrives in a later phase. Newlines and tabs are not supported.",
+                    kind="validation")
+        return text.replace(" ", "%s")
+
+    def input_text(self, text: str) -> None:
+        self.shell("input", "text", self.escape_input_text(text), timeout=TIMEOUT_INTERACT)
+
+    def launch(self, pkg: str) -> None:
+        validate_package(pkg)
+        self.shell("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1",
+                   timeout=TIMEOUT_INTERACT)
+
+    def force_stop(self, pkg: str) -> None:
+        validate_package(pkg)
+        self.shell("am", "force-stop", pkg, timeout=TIMEOUT_INTERACT)
+
+    def app_state(self, pkg: str) -> str:
+        """One of not-installed, not-running, background, foreground."""
+        validate_package(pkg)
+        try:
+            path = self.shell("pm", "path", pkg, timeout=TIMEOUT_PROBE)
+        except AndroidError as e:
+            if e.kind != "validation":
+                raise
+            return "not-installed"
+        if not path.strip():
+            return "not-installed"
+        try:
+            pid = self.shell("pidof", pkg, timeout=TIMEOUT_PROBE)
+        except AndroidError as e:
+            if e.kind != "validation":
+                raise
+            return "not-running"
+        if not pid.strip():
+            return "not-running"
+        window = self.shell("dumpsys", "window", timeout=TIMEOUT_PROBE)
+        focused = parse_focused_package(window.decode("utf-8", "replace"))
+        return "foreground" if focused == pkg else "background"
+
+    def open_url(self, url: str) -> None:
+        if not url or any(c.isspace() for c in url):
+            raise AndroidError("URL must be non-empty and contain no whitespace.",
+                               kind="validation")
+        if len(url) > _MAX_URL_LEN:
+            raise AndroidError(f"URL is longer than {_MAX_URL_LEN} characters.",
+                               kind="validation")
+        self.shell("am", "start", "-a", "android.intent.action.VIEW", "-d", url,
+                   timeout=TIMEOUT_INTERACT)
+
+    def install(self, path: str) -> None:
+        if not path.lower().endswith(".apk") or not os.path.isfile(path):
+            raise AndroidError(f"{path!r} is not an existing .apk file.", kind="validation")
+        if self.serial is None:
+            raise AndroidError("No device selected; call select_serial first.",
+                               kind="validation")
+        self.host("-s", self.serial, "install", "-r", path, timeout=TIMEOUT_TREE)
+
+    def set_orientation(self, value: str) -> None:
+        value = value.upper() if isinstance(value, str) else value
+        if value == "AUTO":
+            self.shell("settings", "put", "system", "accelerometer_rotation", "1",
+                       timeout=TIMEOUT_INTERACT)
+            return
+        rotation = {"PORTRAIT": "0", "LANDSCAPE": "1"}.get(value)
+        if rotation is None:
+            raise AndroidError(
+                "Orientation must be PORTRAIT, LANDSCAPE or AUTO.", kind="validation")
+        self.shell("settings", "put", "system", "accelerometer_rotation", "0",
+                   timeout=TIMEOUT_INTERACT)
+        self.shell("settings", "put", "system", "user_rotation", rotation,
+                   timeout=TIMEOUT_INTERACT)
 
     def select_serial(self, explicit: str | None) -> str:
         """Pick and pin the target device; later calls reuse the pin."""
