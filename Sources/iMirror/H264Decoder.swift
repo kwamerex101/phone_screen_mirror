@@ -14,7 +14,8 @@ enum H264DecoderError: Error, Equatable {
 
 /// Decodes scrcpy's H.264 (Annex-B) into BGRA pixel buffers with VideoToolbox.
 /// All state lives on one private serial queue; `onFrame` and `onFailure` are
-/// delivered on it, so consumers must only retain or hop off quickly.
+/// delivered on it. Calling `configure`, `invalidate` or the inspection properties
+/// from those callbacks is safe: calls made on the queue run inline.
 final class H264Decoder {
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
     var onFailure: ((Error) -> Void)?
@@ -22,6 +23,7 @@ final class H264Decoder {
     private static let maxConsecutiveErrors = 3
 
     private let queue = DispatchQueue(label: "imirror.h264.decoder", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
     private var session: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var currentSPS: Data?
@@ -29,18 +31,28 @@ final class H264Decoder {
     private var consecutiveErrors = 0
     private var generation = 0
 
+    init() {
+        queue.setSpecific(key: queueKey, value: ())
+    }
+
+    /// Runs `body` on the decoder queue, inline when already on it (avoids a sync deadlock).
+    private func onQueue<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
+        return try queue.sync(execute: body)
+    }
+
     /// Number of decompression sessions built so far. Lets tests tell a rebuild from a reuse.
-    var sessionGeneration: Int { queue.sync { generation } }
+    var sessionGeneration: Int { onQueue { generation } }
 
     /// Dimensions the decoder reports from its format description (may be macroblock padded).
     var formatDimensions: CMVideoDimensions? {
-        queue.sync { formatDescription.map { CMVideoFormatDescriptionGetDimensions($0) } }
+        onQueue { formatDescription.map { CMVideoFormatDescriptionGetDimensions($0) } }
     }
 
     /// Feeds an Annex-B config packet (SPS + PPS). A config whose SPS matches the current
     /// one is ignored; a different SPS rebuilds the session and waits for the next key frame.
     func configure(config: Data) throws {
-        try queue.sync {
+        try onQueue {
             guard let sets = AnnexB.parameterSets(config) else {
                 throw H264DecoderError.missingParameterSets
             }
@@ -58,14 +70,19 @@ final class H264Decoder {
             }
             do {
                 let sample = try makeSampleBuffer(packet: packet, pts: pts, format: formatDescription)
+                let submission = Submission(generation: generation)
                 let status = VTDecompressionSessionDecodeFrame(
                     session, sampleBuffer: sample, flags: [], infoFlagsOut: nil
                 ) { [weak self] status, _, imageBuffer, presentationTime, _ in
                     self?.queue.async {
-                        self?.handleOutput(status: status, image: imageBuffer, time: presentationTime)
+                        self?.handleOutput(submission, status: status, image: imageBuffer, time: presentationTime)
                     }
                 }
-                if status != noErr { recordError(H264DecoderError.decode(status)) }
+                if status != noErr {
+                    // The handler may still fire for this frame; count the failure only once.
+                    submission.counted = true
+                    recordError(H264DecoderError.decode(status))
+                }
             } catch {
                 recordError(error)
             }
@@ -73,7 +90,7 @@ final class H264Decoder {
     }
 
     func invalidate() {
-        queue.sync {
+        onQueue {
             tearDownSession()
             currentSPS = nil
             onFrame = nil
@@ -174,9 +191,18 @@ final class H264Decoder {
         return sample
     }
 
-    private func handleOutput(status: OSStatus, image: CVImageBuffer?, time: CMTime) {
+    /// One submitted frame. `counted` is set when a synchronous error was already recorded.
+    private final class Submission {
+        let generation: Int
+        var counted = false
+        init(generation: Int) { self.generation = generation }
+    }
+
+    private func handleOutput(_ submission: Submission, status: OSStatus, image: CVImageBuffer?, time: CMTime) {
+        // Output from a torn-down session must not touch the current one.
+        guard submission.generation == generation else { return }
         guard status == noErr, let image else {
-            recordError(H264DecoderError.decode(status))
+            if !submission.counted { recordError(H264DecoderError.decode(status)) }
             return
         }
         consecutiveErrors = 0

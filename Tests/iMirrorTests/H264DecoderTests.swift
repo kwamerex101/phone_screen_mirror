@@ -119,4 +119,87 @@ final class H264DecoderTests: XCTestCase {
         XCTAssertFalse(failed)
         decoder.invalidate()
     }
+
+    // MARK: - Failure counting and reentrancy
+
+    /// A key-flagged Annex-B packet that is not decodable.
+    private let garbage = Data([0, 0, 0, 1, 0x65] + [UInt8](repeating: 0xff, count: 64))
+
+    private func drain(_ decoder: H264Decoder) {
+        _ = decoder.sessionGeneration // queue.sync flushes everything queued before it
+    }
+
+    func testThreeConsecutiveErrorsCallOnFailureOnce() throws {
+        let fixture = try loadFixture()
+        let decoder = H264Decoder()
+        var failures = 0
+        decoder.onFailure = { _ in failures += 1 }
+        try decoder.configure(config: fixture.config)
+
+        decoder.decode(packet: garbage, pts: 1, isKey: true)
+        decoder.decode(packet: garbage, pts: 2, isKey: true)
+        Thread.sleep(forTimeInterval: 0.3)
+        drain(decoder)
+        XCTAssertEqual(failures, 0, "two errors must not fail (and one error must count once)")
+
+        decoder.decode(packet: garbage, pts: 3, isKey: true)
+        Thread.sleep(forTimeInterval: 0.3)
+        drain(decoder)
+        XCTAssertEqual(failures, 1)
+        decoder.invalidate()
+    }
+
+    func testGoodFrameResetsErrorCount() throws {
+        let fixture = try loadFixture()
+        let key = try XCTUnwrap(fixture.packets.first { $0.isKey })
+        let decoder = H264Decoder()
+        var failures = 0
+        let frame = expectation(description: "frame")
+        frame.assertForOverFulfill = false
+        decoder.onFailure = { _ in failures += 1 }
+        decoder.onFrame = { _, _ in frame.fulfill() }
+        try decoder.configure(config: fixture.config)
+
+        decoder.decode(packet: garbage, pts: 1, isKey: true)
+        decoder.decode(packet: garbage, pts: 2, isKey: true)
+        decoder.decode(packet: key.data, pts: key.pts, isKey: true)
+        wait(for: [frame], timeout: 2)
+        decoder.decode(packet: garbage, pts: 3, isKey: true)
+        decoder.decode(packet: garbage, pts: 4, isKey: true)
+        Thread.sleep(forTimeInterval: 0.3)
+        drain(decoder)
+        XCTAssertEqual(failures, 0, "counter must restart after a good frame")
+        decoder.invalidate()
+    }
+
+    func testOnFailureMayCallInvalidate() throws {
+        let fixture = try loadFixture()
+        let decoder = H264Decoder()
+        let done = expectation(description: "failure handled")
+        decoder.onFailure = { [unowned decoder] _ in
+            decoder.invalidate()
+            done.fulfill()
+        }
+        try decoder.configure(config: fixture.config)
+        for pts in 1...3 { decoder.decode(packet: garbage, pts: UInt64(pts), isKey: true) }
+        wait(for: [done], timeout: 2)
+    }
+
+    func testOnFrameMayCallConfigure() throws {
+        let fixture = try loadFixture()
+        let key = try XCTUnwrap(fixture.packets.first { $0.isKey })
+        let decoder = H264Decoder()
+        let done = expectation(description: "reconfigured in callback")
+        done.assertForOverFulfill = false
+        var threw = false
+        decoder.onFrame = { [unowned decoder] _, _ in
+            do { try decoder.configure(config: fixture.config) } catch { threw = true }
+            done.fulfill()
+        }
+        try decoder.configure(config: fixture.config)
+        decoder.decode(packet: key.data, pts: key.pts, isKey: true)
+        wait(for: [done], timeout: 2)
+        XCTAssertFalse(threw)
+        decoder.invalidate()
+    }
 }
