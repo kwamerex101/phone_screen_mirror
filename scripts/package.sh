@@ -11,12 +11,12 @@
 #
 # Usage:
 #   ./scripts/package.sh                 # auto-detect signing identity
-#   NOTARY_PROFILE=imirror ./scripts/package.sh   # also notarize + staple
+#   NOTARY_PROFILE=ListenToMe ./scripts/package.sh   # also notarize + staple
 #   WITH_WDA=build/WebDriverAgent.ipa ./scripts/package.sh
 #
 # One-time notary profile setup (per machine):
-#   xcrun notarytool store-credentials imirror \
-#       --apple-id you@example.com --team-id HOMEKARETEAMID --password <app-specific-pw>
+#   xcrun notarytool store-credentials ListenToMe \
+#       --apple-id <apple-id> --team-id 6697RW78AJ   (prompts for the app-specific password)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -151,7 +151,10 @@ STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 cp "$ROOT/CHANGELOG.md" "$STAGE/CHANGELOG.md"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "iMirror" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# hdiutil's own size estimate for -srcfolder can come out too small on APFS and fail
+# with "No space left on device"; give it the staged size plus headroom.
+STAGE_MB="$(du -sm "$STAGE" | cut -f1)"
+hdiutil create -volname "iMirror" -srcfolder "$STAGE" -size "$(( STAGE_MB * 2 + 50 ))m" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
 echo "    $DMG"
 
