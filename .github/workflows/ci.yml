@@ -17,9 +17,9 @@ jobs:
       - name: Install MCP test dependencies
         run: python -m pip install -r mcp-server/requirements.txt pytest
       - name: Test MCP without hardware
-        run: python -m pytest mcp-server/test_imirror_mcp.py mcp-server/test_wda_bringup.py -q
+        run: python -m pytest mcp-server/test_imirror_mcp.py mcp-server/test_wda_bringup.py mcp-server/test_android_backend.py -q
       - name: Compile MCP modules
-        run: python -m py_compile mcp-server/imirror_mcp.py mcp-server/wda_bringup.py
+        run: python -m py_compile mcp-server/imirror_mcp.py mcp-server/wda_bringup.py mcp-server/android_backend.py
 
   build-test:
     # macos-26 gives Swift 6.3 (Xcode 26), the toolchain we build and ship the
