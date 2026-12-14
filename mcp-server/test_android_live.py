@@ -64,20 +64,38 @@ def adb(m):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def restore_rotation(adb):
-    """Remember rotation settings up front and put them back at the end."""
+def restore_rotation(m, adb):
+    """Remember rotation settings up front and put them back at the end, including
+    the displayed rotation (settings alone do not rotate a display that is already
+    turned, so teardown nudges it)."""
     def get(key: str) -> str:
         return adb.shell("settings", "get", "system", key, timeout=10).decode().strip()
 
+    def put(key: str, value: str) -> None:
+        adb.shell("settings", "put", "system", key, value, timeout=10)
+
     orig = {k: get(k) for k in ("accelerometer_rotation", "user_rotation")}
-    print(f"\noriginal rotation settings: {orig}")
+    w0, h0 = json.loads(m.ios_window_size()).values()
+    was_portrait = h0 > w0
+    print(f"\noriginal rotation settings: {orig}, portrait={was_portrait}")
     yield orig
+    # Nudge: pin the original user rotation with auto-rotate off, then restore auto-rotate.
+    put("accelerometer_rotation", "0")
+    put("user_rotation", orig["user_rotation"] if orig["user_rotation"] not in ("", "null") else "0")
+    time.sleep(1.5)
     for k, v in orig.items():
         if v not in ("", "null"):
-            adb.shell("settings", "put", "system", k, v, timeout=10)
+            put(k, v)
     now = {k: get(k) for k in orig}
     print(f"rotation settings after restore: {now}")
     assert now == orig, f"rotation not restored: wanted {orig}, got {now}"
+    if was_portrait:
+        for _ in range(10):
+            w, h = json.loads(m.ios_window_size()).values()
+            if h > w:
+                break
+            time.sleep(0.5)
+        assert h > w, f"display left in landscape after teardown: {w}x{h}"
 
 
 def tree_text(m) -> str:
@@ -109,6 +127,25 @@ def back_out_of_search(m) -> None:
         m.ios_press_button("back")
         time.sleep(0.7)
     assert "search_panel" not in tree_text(m), "search UI still open after 4 backs"
+
+
+def ensure_settings_top_level(m) -> None:
+    """Leave Settings on its top-level list with the Search row visible, relaunching
+    it when an earlier failure left it elsewhere."""
+    if not tree_lines_with(m, 'label="About phone"'):
+        m.ios_terminate_app(SETTINGS)
+        m.ios_launch_app(SETTINGS)
+        m.ios_wait_for("Settings", timeout_s=10)
+        if not tree_lines_with(m, 'label="About phone"'):
+            m.ios_scroll_to("About phone", max_swipes=12)
+    assert tree_lines_with(m, 'label="About phone"'), "not on the Settings top-level list"
+    if not tree_lines_with(m, 'label="Search"'):
+        m.ios_scroll_to("Search", direction="up", max_swipes=12)
+    assert tree_lines_with(m, 'label="Search"'), "Search row not visible on the top-level list"
+
+
+ABOUT_ONLY_LABELS = ("Model name", "Software information", "Status information",
+                     "Legal information")
 
 
 def test_status_ready(m):
@@ -181,8 +218,11 @@ def test_find_and_tap_navigation_row_then_back(m):
     for i in range(SAMPLES + 1):
         timed("find_and_tap (dump + tap)", m.ios_find_and_tap, label)
         time.sleep(1.0)
-        # The tap must have moved us off the top-level list.
-        assert not tree_lines_with(m, 'label="Sign in to your Galaxy"'), "still on the top-level list"
+        # The tap must have moved us off the top-level list: the "About phone" row is
+        # gone, or a label that only exists on the About page is showing.
+        left = (not tree_lines_with(m, f'label="{label}"')
+                or any(tree_lines_with(m, f'label="{x}"') for x in ABOUT_ONLY_LABELS))
+        assert left, "still on the top-level list after tapping About phone"
         assert json.loads(m.ios_app_state(SETTINGS))["state"] == "foreground"
         timed("press_button back", m.ios_press_button, "back")
         time.sleep(1.0)
@@ -193,6 +233,7 @@ def test_find_and_tap_navigation_row_then_back(m):
 
 
 def test_type_into_settings_search(m):
+    ensure_settings_top_level(m)
     m.ios_find_and_tap("Search")
     time.sleep(1.0)
     assert search_field_lines(m), "search field did not open"
@@ -208,6 +249,7 @@ def test_type_into_settings_search(m):
 
 def test_type_literal_percent_s(m):
     """`100%sure` exercises the literal-%s split (adb `input text` turns %s into a space)."""
+    ensure_settings_top_level(m)
     m.ios_find_and_tap("Search")
     time.sleep(1.0)
     assert search_field_lines(m), "search field did not open"
