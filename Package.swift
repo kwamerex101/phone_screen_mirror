@@ -21,7 +21,9 @@ let package = Package(
         .testTarget(
             name: "iMirrorCoreTests",
             dependencies: ["iMirrorCore"],
-            path: "Tests/iMirrorCoreTests"
+            path: "Tests/iMirrorCoreTests",
+            // Protocol fixtures are read by path (#filePath), not bundled.
+            exclude: ["Fixtures"]
         ),
         .testTarget(
             name: "iMirrorTests",
