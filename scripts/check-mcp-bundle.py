@@ -17,6 +17,8 @@ from mcp.client.stdio import stdio_client
 
 async def check(app: Path) -> None:
     server = app.resolve() / "Contents/Resources/mcp-server/imirror_mcp.py"
+    backend = server.parent / "android_backend.py"
+    assert backend.is_file(), f"missing bundled Android backend: {backend}"
     def snapshot() -> dict[str, str]:
         return {str(path.relative_to(server.parent)): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in server.parent.rglob("*") if path.is_file()}

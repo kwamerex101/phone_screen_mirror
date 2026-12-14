@@ -13,7 +13,7 @@ There is **no CI**. Before committing or opening a PR for anything under
 `mcp-server/`, run the unit suite locally and make sure it passes:
 
 ```bash
-mcp-server/.venv/bin/python -m pytest mcp-server/test_imirror_mcp.py
+mcp-server/.venv/bin/python -m pytest mcp-server/test_imirror_mcp.py mcp-server/test_android_backend.py
 ```
 
 First-time setup (creates the venv the command above expects):
@@ -26,10 +26,10 @@ mcp-server/.venv/bin/pip install "mcp[cli]" pytest
 The unit tests stub the HTTP layer, so they need **no device and no
 WebDriverAgent**. Keep them that way — new tests must not require a phone.
 
-When you change `imirror_mcp.py`, also run a quick compile check:
+When you change `imirror_mcp.py` or `android_backend.py`, also run a quick compile check:
 
 ```bash
-mcp-server/.venv/bin/python -m py_compile mcp-server/imirror_mcp.py
+mcp-server/.venv/bin/python -m py_compile mcp-server/imirror_mcp.py mcp-server/android_backend.py
 ```
 
 ### Live integration tests (optional, needs a device)

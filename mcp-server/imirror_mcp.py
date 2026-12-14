@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""iMirror MCP — drive a real iPhone from an MCP client (Claude).
+"""iMirror MCP: drive a real iPhone (or a USB Android phone) from an MCP client (Claude).
 
 A thin MCP server over WebDriverAgent (XCUITest). It assumes WDA is reachable on
 loopback at http://127.0.0.1:8100 — which the iMirror macOS app brings up itself
@@ -15,10 +15,15 @@ on a device you own, with consent.
 
 Run:  pip install "mcp[cli]"  &&  python imirror_mcp.py
 Override target:  IMIRROR_WDA=http://127.0.0.1:8100
+
+Android: set IMIRROR_TARGET=android to drive one USB-connected Android phone over
+adb instead (see android_backend.py). adb is found via IMIRROR_ADB, PATH, or the
+usual install locations; IMIRROR_ANDROID_SERIAL picks a phone when several are
+attached. Wireless debugging and remote adb servers are refused.
 """
 from __future__ import annotations
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 import atexit
 import base64

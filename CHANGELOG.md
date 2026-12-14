@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Add an Android row to the MCP install section in Settings. It registers an
+  `imirror-android` server and writes `IMIRROR_ADB` into the config when it
+  finds adb.
+- Update the bundled MCP server to 1.4.0 (see below).
+
+### MCP server 1.4.0
+
+- Add an `imirror-android` profile (`IMIRROR_TARGET=android`) that drives one
+  USB-connected Android phone over adb. It was developed against a Samsung
+  Galaxy A54 on Android 17. It has not yet been run against other devices.
+- Add 30 platform-neutral `device_*` tools on every profile. The `ios_*` names
+  stay on the `imirror` and `imirror-sim` profiles as deprecated aliases, to be
+  removed in 1.5.0.
+- Show `sim_*` tools only on the simulator profile.
+- Android limits: USB only (wireless debugging, `adb connect`, and remote adb
+  servers are refused), `device_type` accepts ASCII only, and the clipboard
+  tools are unsupported for now.
+
 ## 0.9.0 - 2026-11-08
 
 - Redesign the Settings popover with glass styling and two control mode cards.

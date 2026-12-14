@@ -34,6 +34,10 @@ Features:
   The preview follows screen-size and orientation changes and saves PNG screenshots.
 - **Audio routing.** Fast USB capture may route iPhone audio to the Mac.
   WebDriverAgent mode can fall back to MJPEG when USB video is unavailable.
+- **Android over adb (MCP).** The MCP server can also drive one USB-connected
+  Android phone (`imirror-android` profile) with the same `device_*` tools. It
+  needs adb and USB debugging, and was developed against a Samsung Galaxy A54 on
+  Android 17. See [mcp-server/README.md](mcp-server/README.md#running-against-an-android-phone).
 - **Toolbar** — Screenshot, an input status dot, Control, Settings, and Home.
 - **Control** — tap, drag, two-finger trackpad scroll (with flick detection),
   type, Home, driven from the preview.
@@ -317,6 +321,14 @@ view and drive the sim through Apple's Simulator app and Claude — same `ios_*`
 tools, plus simulator-only `sim_push` / `sim_privacy` / `sim_status_bar`.
 **Requires Xcode**; the packaged app bundles the WebDriverAgent source and builds
 it once with your Xcode on first Enable (cached afterward).
+
+**Android (optional).** The same server can drive a USB-connected Android phone
+over adb. Install adb (`brew install --cask android-platform-tools`), enable USB
+debugging on the phone, and use the **Android** row under **Settings (⚙) → MCP
+server** to register the `imirror-android` profile. Tools are the platform-neutral
+`device_*` names; the `ios_*` names on the iOS profiles are deprecated aliases and
+are planned for removal in server 1.5.0. Android is USB only, and clipboard tools
+are not supported yet. Details are in [mcp-server/README.md](mcp-server/README.md).
 
 ## Packaging / distribution
 
