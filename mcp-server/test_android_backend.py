@@ -1147,3 +1147,274 @@ def test_android_screenshot_png_recorded(amod, tmp_path):
     step = amod._run["steps"][-1]
     assert step["action"] == "screenshot" and step["screenshot"].endswith(".png")
     assert (tmp_path / step["screenshot"]).read_bytes() == PNG
+
+
+# ---- tree-based tools, alerts, run reports and the WDA guard ----
+
+class DumpRunner:
+    """Serves successive uiautomator dumps (the last one repeats); other commands get b""."""
+
+    def __init__(self, xmls: list[str], extra: dict[str, bytes] | None = None):
+        self.xmls = xmls
+        self.extra = extra or {}
+        self.calls: list[list[str]] = []
+        self.dumps = 0
+
+    def __call__(self, argv, timeout):
+        self.calls.append(argv)
+        cmd = argv[4] if len(argv) > 4 else " ".join(argv)
+        if cmd.startswith("uiautomator"):
+            self.dumps += 1
+            return b"UI hierarchy dumped to: x\n"
+        if cmd.startswith("cat"):
+            return self.xmls[min(self.dumps, len(self.xmls)) - 1].encode()
+        for key, out in self.extra.items():
+            if key in " ".join(argv):
+                return out
+        return b""
+
+
+def _dump_android(amod, *names, extra=None):
+    replies = {
+        "getprop": fixture_text("getprop.txt").encode(),
+        "wm size": fixture_text("wm_size.txt").encode(),
+        "dumpsys display": fixture_text("dumpsys_display.txt").encode(),
+    }
+    replies.update(extra or {})
+    runner = DumpRunner([fixture_text(n) for n in names], replies)
+    amod._adb = ab.Adb("/fake/adb", runner, serial=SERIAL)
+    return runner
+
+
+def _taps(runner) -> list[str]:
+    return [c[4] for c in runner.calls if len(c) > 4 and c[4].startswith("input tap")]
+
+
+def test_android_source_text_and_xml(amod):
+    _dump_android(amod, "ui_list.xml")
+    text = amod.ios_source()
+    lines = text.splitlines()
+    assert any('label="Grammatical gender"' in l for l in lines)
+    # bare layout containers (no label, not clickable) are collapsed
+    for l in lines[1:]:
+        if l.strip().split(" ")[0].endswith("Layout"):
+            assert any(k in l for k in ('name="', 'label="', 'id="', "hittable")), l
+    assert not any(l.lstrip().startswith("Hierarchy") for l in lines)
+    xml = amod.ios_source(format="xml")
+    assert xml.startswith("<?xml") and "<hierarchy" in xml
+    tree = json.loads(amod.ios_source(format="json"))
+    assert tree["type"] == "Hierarchy"
+    # json keeps the full normalized tree: containers still report enabled
+    assert tree["children"][0]["enabled"] is True
+
+
+def test_android_source_text_keeps_clickable_container(amod):
+    _dump_android(amod, "ui_permission_dialog.xml")
+    text = amod.ios_source()
+    assert 'id="com.android.permissioncontroller:id/grant_dialog"' in text
+    assert 'label="Allow"' in text
+
+
+def test_android_find_and_tap_taps_centre(amod, tmp_path):
+    r = _dump_android(amod, "ui_list.xml")
+    _start_run(amod, tmp_path)
+    assert amod.ios_find_and_tap("Grammatical gender") == "tapped element 'Grammatical gender'"
+    # title bounds [79,172][459,225] -> centre (269.0, 198.5)
+    assert _taps(r) == ["input tap 269 198"]
+    assert amod._run["steps"][-1]["action"] == "find_and_tap"
+
+
+def test_android_find_and_tap_not_found(amod):
+    _dump_android(amod, "ui_list.xml")
+    with pytest.raises(RuntimeError, match="No element matching 'Nope'"):
+        amod.ios_find_and_tap("Nope")
+
+
+def test_android_find_by_resource_id_short_and_full(amod):
+    root = ab.parse_uiautomator_xml(fixture_text("ui_list.xml"))
+    short = amod._find_node(root, "title", False)
+    full = amod._find_node(root, "android:id/title", False)
+    assert short is full
+    assert short["label"] == "Quick settings developer tiles"
+    assert amod._find_node(root, "no such thing", False) is None
+
+
+def test_android_find_node_visible_only(amod):
+    xml = ('<hierarchy rotation="0">'
+           '<node text="Go" class="android.widget.Button" visible-to-user="false" '
+           'bounds="[0,0][10,10]"/>'
+           '<node text="Go" class="android.widget.Button" bounds="[20,20][40,40]"/>'
+           '</hierarchy>')
+    root = ab.parse_uiautomator_xml(xml)
+    assert amod._find_node(root, "Go", False)["rect"] == (0.0, 0.0, 10.0, 10.0)
+    assert amod._find_node(root, "Go", True)["rect"] == (20.0, 20.0, 20.0, 20.0)
+
+
+def test_android_wait_for_found_and_not_found(amod):
+    _dump_android(amod, "ui_list.xml")
+    assert amod.ios_wait_for("USB debugging", timeout_s=1).startswith("found 'USB debugging'")
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_wait_for("Nope", timeout_s=0)
+    assert str(ei.value).endswith("[kind=not_found]")
+    assert "Current screen" in str(ei.value)
+
+
+def test_android_wait_for_times_out_kind_timeout(amod):
+    class Idle(ScriptRunner):
+        def __call__(self, argv, timeout):
+            self.calls.append(argv)
+            if argv[4].startswith("uiautomator"):
+                return IDLE_ERR
+            return b""
+
+    amod._adb = ab.Adb("/fake/adb", Idle([]), serial=SERIAL)
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_wait_for("USB debugging", timeout_s=0)
+    assert str(ei.value).endswith("[kind=timeout]")
+
+
+def test_android_assert_visible_and_not_visible(amod, tmp_path):
+    _dump_android(amod, "ui_list.xml")
+    _start_run(amod, tmp_path)
+    assert amod.ios_assert_visible("USB debugging", timeout_s=0) == "PASS: 'USB debugging' is visible"
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_assert_visible("Nope", timeout_s=0)
+    assert str(ei.value).endswith("[kind=not_found]")
+    with pytest.raises(amod.MCPToolError):
+        amod.ios_assert_not_visible("USB debugging", timeout_s=0)
+
+
+def test_android_assert_not_visible_passes(amod, tmp_path):
+    _dump_android(amod, "ui_list.xml")
+    _start_run(amod, tmp_path)
+    assert amod.ios_assert_not_visible("Nope", timeout_s=0) == "PASS: 'Nope' is not visible"
+    assert [s["action"] for s in amod._run["steps"]] == ["note"]
+
+
+def test_android_scroll_to_found_after_one_swipe(amod, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    # the permission dialog dump lacks the label; the list dump has it
+    r = _dump_android(amod, "ui_permission_dialog.xml", "ui_list.xml")
+    out = json.loads(amod.ios_scroll_to("USB debugging", settle_ms=0))
+    assert out == {"found": True, "swipes": 1}
+    assert sum(1 for c in r.calls if len(c) > 4 and c[4].startswith("input swipe")) == 1
+
+
+def test_android_await_idle_stable(amod):
+    r = _dump_android(amod, "ui_list.xml")
+    out = json.loads(amod.ios_await_idle(timeout_s=5, min_stable_ms=0))
+    assert out["verdict"] == "settled"
+    assert out["reads"] >= 2
+    assert r.dumps >= 2
+
+
+def test_android_await_idle_still_moving(amod, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    _dump_android(amod, "ui_permission_dialog.xml", "ui_list.xml")
+    out = json.loads(amod.ios_await_idle(timeout_s=0, min_stable_ms=0))
+    assert out["verdict"] in ("too-few-reads", "still-moving", "settled")
+    assert out["reads"] >= 1
+
+
+def test_android_alert_get_lists_buttons(amod):
+    _dump_android(amod, "ui_permission_dialog.xml")
+    out = json.loads(amod.ios_alert("get"))
+    assert out["present"] is True
+    assert out["buttons"] == ["Allow", "Don't allow"]
+
+
+def test_android_alert_none_not_found(amod):
+    _dump_android(amod, "ui_list.xml")
+    assert json.loads(amod.ios_alert("get")) == {"present": False, "buttons": []}
+    for action in ("accept", "dismiss"):
+        with pytest.raises(amod.MCPToolError) as ei:
+            amod.ios_alert(action)
+        assert str(ei.value).endswith("[kind=not_found]")
+
+
+def test_android_alert_accept_default(amod):
+    r = _dump_android(amod, "ui_permission_dialog.xml")
+    out = json.loads(amod.ios_alert("accept"))
+    assert out == {"present": True, "action": "accept", "button_label": "Allow"}
+    # Allow bounds [67,1864][1013,1983] -> centre (540, 1923.5)
+    assert _taps(r) == ["input tap 540 1924"]
+
+
+def test_android_alert_dismiss_default_and_named(amod):
+    r = _dump_android(amod, "ui_permission_dialog.xml")
+    out = json.loads(amod.ios_alert("dismiss"))
+    assert out["button_label"] == "Don't allow"
+    assert len(_taps(r)) == 1
+    r2 = _dump_android(amod, "ui_permission_dialog.xml")
+    out = json.loads(amod.ios_alert("accept", button_label="Don't allow"))
+    assert out["button_label"] == "Don't allow"
+    assert len(_taps(r2)) == 1
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_alert("accept", button_label="Maybe")
+    assert str(ei.value).endswith("[kind=not_found]")
+
+
+def test_android_alert_ignores_non_alert_clickables(amod):
+    # clickable nodes from the app itself are not alert buttons
+    xml = ('<hierarchy rotation="0"><node text="OK" class="android.widget.Button" '
+           'package="com.example.app" clickable="true" bounds="[0,0][10,10]"/></hierarchy>')
+    amod._adb = ab.Adb("/fake/adb", DumpRunner([xml]), serial=SERIAL)
+    assert json.loads(amod.ios_alert("get")) == {"present": False, "buttons": []}
+
+
+def test_android_run_report_header_says_android(amod, tmp_path, monkeypatch):
+    monkeypatch.setenv("IMIRROR_RUNS_DIR", str(tmp_path))
+    _dump_android(amod, "ui_list.xml")
+    amod.ios_start_run("android-run")
+    assert amod._run["os"] == "Android 17"
+    path = amod.ios_finish_run(video="none")
+    html_text = pathlib.Path(path).read_text(encoding="utf-8")
+    assert "Android 17" in html_text
+    assert "iOS " not in html_text
+
+
+def test_android_start_run_survives_device_info_failure(amod, tmp_path, monkeypatch):
+    monkeypatch.setenv("IMIRROR_RUNS_DIR", str(tmp_path))
+
+    class Gone(ScriptRunner):
+        def __call__(self, argv, timeout):
+            raise ab.AndroidError("gone", kind="unreachable")
+
+    amod._adb = ab.Adb("/fake/adb", Gone([]), serial=SERIAL)
+    amod.ios_start_run("x")
+    assert amod._run["active"] and amod._run["os"] is None
+
+
+def test_ios_report_header_unchanged_text(imod, tmp_path, monkeypatch):
+    monkeypatch.setenv("IMIRROR_RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr(imod, "_req", lambda *a, **k: (
+        200, {"value": {"device": "iPhone", "os": {"version": "18.2"}}}))
+    imod.ios_start_run("ios-run")
+    assert imod._run["os"] == "iOS 18.2"
+    path = imod.ios_finish_run(video="none")
+    html_text = pathlib.Path(path).read_text(encoding="utf-8")
+    assert "iOS 18.2" in html_text
+
+
+def test_android_wda_transport_is_guarded(amod):
+    for call in (lambda: amod._req("GET", "/status"), lambda: amod._ensure_session()):
+        with pytest.raises(amod.MCPToolError) as ei:
+            call()
+        assert "not available on Android" in str(ei.value)
+        assert str(ei.value).endswith("[kind=unsupported]")
+    amod._session["id"] = "cached"
+    with pytest.raises(amod.MCPToolError):
+        amod._ensure_session()
+
+
+def test_android_run_sequence_never_reaches_wda(amod, tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    r = _dump_android(amod, "ui_list.xml")
+    out = json.loads(amod.ios_run_sequence([
+        {"action": "wait_for", "text": "USB debugging", "timeout_s": 1},
+        {"action": "find_and_tap", "text": "Grammatical gender"},
+        {"action": "assert_not_visible", "text": "Nope", "timeout_s": 0},
+        {"action": "scroll", "direction": "down"},
+        {"action": "tap", "x": 10, "y": 20},
+    ]))
+    assert out["ok"] is True, out

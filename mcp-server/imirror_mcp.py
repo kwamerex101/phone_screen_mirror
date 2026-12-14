@@ -227,7 +227,7 @@ _session: dict[str, str | None] = {"id": None}
 # appended to _run["steps"], and ios_finish_run renders them into a report.
 _run: dict[str, Any] = {
     "active": False, "dir": None, "label": None, "started": None,
-    "device": None, "ios": None, "steps": [],
+    "device": None, "os": None, "steps": [],
     "recorder": None, "recording": None,
 }
 
@@ -374,8 +374,18 @@ def _unknown_request_outcome(method: str, path: str, error: Exception) -> MCPToo
         "it; this request was not replayed.", kind=ErrorKind.OUTCOME_UNKNOWN)
 
 
+def _no_wda_on_android(what: str) -> None:
+    """Guard for the WDA transport helpers: the Android target talks to adb only,
+    so any path that still reaches WDA is a bug we surface as 'unsupported'."""
+    if _IS_ANDROID:
+        raise MCPToolError(
+            f"{what} is not available on Android (it needs WebDriverAgent, which "
+            "only the iOS targets use).", kind=ErrorKind.UNSUPPORTED)
+
+
 def _req(method: str, path: str, body: dict | None = None,
          timeout: float = _TIMEOUT_INTERACT) -> tuple[int, dict[str, Any]]:
+    _no_wda_on_android(f"WDA request {method} {path}")
     data = json.dumps(body).encode() if body is not None else None
     # WDA uses POST for element searches even though those routes only read UI.
     # Keep this allowlist exact: element clicks and other mutations must not replay.
@@ -474,6 +484,7 @@ def _screenshot_quality() -> int:
 
 
 def _ensure_session() -> str:
+    _no_wda_on_android("A WDA session")
     if _session["id"]:
         return _session["id"]  # type: ignore[return-value]
     # WDA owns one active session. Creating an independent agent session makes
@@ -680,6 +691,31 @@ def _find_element(text: str, visible_only: bool = False, _retry: bool = True) ->
            (j.get("value") or {}).get("element-6066-11e4-a52e-4f735466cecf")
 
 
+def _find_node(tree: dict[str, Any], text: str, visible_only: bool) -> dict[str, Any] | None:
+    """First node in reading order (depth-first pre-order) whose label, name,
+    value or identifier equals `text` exactly. With `visible_only` the node must
+    also be visible. Android counterpart of the WDA predicate in `_find_element`."""
+    if (any(node_text == text for node_text in (
+            tree.get("label"), tree.get("name"), tree.get("value"), tree.get("identifier")))
+            and (not visible_only or tree.get("visible"))):
+        return tree
+    for child in tree.get("children") or []:
+        found = _find_node(child, text, visible_only)
+        if found:
+            return found
+    return None
+
+
+def _tap_node(node: dict[str, Any]) -> None:
+    """Tap the centre of a tree node's rect through adb (Android only)."""
+    rect = node.get("rect")
+    if not rect:
+        raise MCPToolError("The matching element has no usable bounds to tap.",
+                           kind=ErrorKind.VALIDATION)
+    x, y, w, h = rect
+    _android_call(lambda: _android().tap(x + w / 2.0, y + h / 2.0))
+
+
 def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str | None, MCPToolError | None]:
     """Call `_find_element`, catching a timeout-class failure so poll loops can
     treat a slow-but-not-wedged lookup as a transient miss instead of
@@ -699,6 +735,9 @@ def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str
     meaning WDA was wedged the whole time).
     """
     try:
+        if _IS_ANDROID:
+            # No element ids on Android: the "element" is the matching tree node.
+            return _find_node(_fetch_source_tree(), text, visible_only), None
         return _find_element(text, visible_only=visible_only), None
     except MCPToolError as e:
         if e.error_kind in (ErrorKind.WEDGED, ErrorKind.TIMEOUT):
@@ -843,8 +882,26 @@ def _fetch_source_xml_tree() -> dict[str, Any]:
     return _norm_source_xml(ET.fromstring(src))
 
 
+def _collapse_android_containers(node: dict[str, Any]) -> None:
+    """Almost every uiautomator node reports enabled="true", which the shared
+    renderer reads as interactive and would list every layout container. Drop
+    `enabled` on nodes that are neither clickable nor carry label/value/identifier
+    so they collapse the way plain containers do on iOS."""
+    has_info = any(node.get(f) for f in ("label", "name", "value", "identifier"))
+    if not node.get("hittable") and not has_info:
+        node["enabled"] = None
+    for child in node.get("children") or []:
+        _collapse_android_containers(child)
+
+
 def _fetch_source_tree() -> dict[str, Any]:
-    """Probe-and-fallback source acquisition (never assume WDA supports JSON)."""
+    """Probe-and-fallback source acquisition (never assume WDA supports JSON).
+    On Android: a uiautomator dump, with plain containers marked non-interactive."""
+    if _IS_ANDROID:
+        root = _android_call(lambda: android_backend.parse_uiautomator_xml(
+            _android().dump_tree_xml()))
+        _collapse_android_containers(root)
+        return root
     return _fetch_source_json_tree() or _fetch_source_xml_tree()
 
 
@@ -975,6 +1032,70 @@ def ios_status() -> str:
     })
 
 
+# Android system dialogs (runtime permission prompts and the like) live in these
+# packages. Buttons are matched by label first; the permission controller's own
+# resource ids are accepted as defaults too.
+ALERT_PACKAGES = ("com.android.permissioncontroller",
+                  "com.google.android.permissioncontroller", "android")
+ALERT_ACCEPT = ("Allow", "While using the app", "Only this time", "OK")
+ALERT_DISMISS = ("Don't allow", "Deny", "Cancel")
+_ALERT_ACCEPT_IDS = ("com.android.permissioncontroller:id/permission_allow_button",)
+_ALERT_DISMISS_IDS = ("com.android.permissioncontroller:id/permission_deny_button",)
+
+
+def _android_alert_buttons(root: dict[str, Any]) -> list[dict[str, Any]]:
+    """Clickable, labelled nodes that belong to a system dialog package."""
+    out: list[dict[str, Any]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.get("package") in ALERT_PACKAGES and node.get("hittable") and node.get("label"):
+            out.append(node)
+        stack.extend(reversed(node.get("children") or []))
+    return out
+
+
+def _android_alert_present(root: dict[str, Any]) -> bool:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.get("package") in ALERT_PACKAGES:
+            return True
+        stack.extend(node.get("children") or [])
+    return False
+
+
+def _android_alert(action: str, button_label: str) -> str:
+    root = _android_call(lambda: android_backend.parse_uiautomator_xml(
+        _android().dump_tree_xml()))
+    buttons = _android_alert_buttons(root)
+    if action == "get":
+        labels: list[str] = []
+        for b in buttons:
+            if b["label"] not in labels:
+                labels.append(b["label"])
+        return json.dumps({"present": _android_alert_present(root) and bool(buttons),
+                           "buttons": labels})
+    target = None
+    if button_label:
+        target = next((b for b in buttons if b["label"] == button_label), None)
+    else:
+        defaults, ids = ((ALERT_ACCEPT, _ALERT_ACCEPT_IDS) if action == "accept"
+                         else (ALERT_DISMISS, _ALERT_DISMISS_IDS))
+        for label in defaults:
+            target = next((b for b in buttons if b["label"] == label), None)
+            if target:
+                break
+        if target is None:
+            target = next((b for b in buttons if b.get("identifier") in ids), None)
+    if target is None:
+        wanted = f"button {button_label!r}" if button_label else f"a default {action} button"
+        raise MCPToolError(f"No system alert with {wanted} is on screen.",
+                           kind=ErrorKind.NOT_FOUND)
+    _tap_node(target)
+    return json.dumps({"present": True, "action": action, "button_label": target["label"]})
+
+
 def _alert_request(method: str, route: str, body: dict | None = None) -> tuple[bool, Any]:
     """Read WDA's alert result without putting potentially private text in errors."""
     sid = _ensure_session()
@@ -1006,6 +1127,8 @@ def ios_alert(action: str = "get", button_label: str = "") -> str:
     if not isinstance(button_label, str) or (action == "get" and button_label):
         raise MCPToolError("button_label must be text and is only valid for accept/dismiss.",
                            kind=ErrorKind.VALIDATION)
+    if _IS_ANDROID:
+        return _android_alert(action, button_label)
     if action == "get":
         present, text = _alert_request("GET", "/alert/text")
         if not present:
@@ -1180,7 +1303,21 @@ def ios_source(format: str = "text") -> str:
 
     Either mode is useful for finding element labels/identifiers to drive
     ios_find_and_tap, or for asserting that expected UI is present.
+
+    On Android the tree comes from a uiautomator dump (a few seconds per read):
+    `text` is the same compact tree, `xml` the raw uiautomator XML, and `json`
+    the full normalized tree (every node, with `package`).
     """
+    if _IS_ANDROID:
+        if format not in ("text", "xml", "json"):
+            raise MCPToolError(f"format must be 'text', 'xml' or 'json', got {format!r}",
+                               kind=ErrorKind.VALIDATION)
+        if format == "text":
+            return _render_source_text(_fetch_source_tree())
+        xml = _android_call(_android().dump_tree_xml)
+        if format == "json":
+            return json.dumps(_android_call(lambda: android_backend.parse_uiautomator_xml(xml)))
+        return xml if len(xml) <= 20000 else xml[:20000] + "\n… (truncated)"
     if format == "xml":
         # /source is a sessionless WDA route. On a complex screen WDA can take
         # far longer than a tap to serialise the whole tree (seen >15s, ~160 KB
@@ -1301,7 +1438,13 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
             candidate_fp, candidate_ts = None, None
         if ts >= deadline:
             break
-        time.sleep(_IDLE_POLL_S)
+        if _IS_ANDROID:
+            # A dump already takes seconds; only wait out what min_stable_ms still needs.
+            owed = (candidate_ts + min_stable_ms / 1000.0 - time.monotonic()
+                    if candidate_ts is not None else 0.0)
+            time.sleep(max(0.0, min(_IDLE_POLL_S, owed)))
+        else:
+            time.sleep(_IDLE_POLL_S)
     stable_ms = (last_ts - candidate_ts) * 1000.0 if candidate_ts is not None else 0.0
     if reads < 2:
         verdict = "too-few-reads"
@@ -1513,6 +1656,10 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
             last_timeout_err = err
         else:
             any_clean = True
+            if eid and _IS_ANDROID:
+                _tap_node(eid)
+                _record("find_and_tap", text)
+                return f"tapped element '{text}'"
             if eid:
                 # The click leg goes through _session_post so a stale-session 404 retries
                 # and a WDA error raises — returning "tapped" on a failed click would mislead.
@@ -2062,11 +2209,18 @@ def ios_start_run(label: str = "test") -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_dir = os.path.join(base, f"{stamp}-{slug}")
     os.makedirs(run_dir, exist_ok=True)
-    device = ios_ver = None
+    device = os_label = None
     try:                                  # best-effort header info; don't fail the run
-        _, st = _req("GET", "/status")
-        v = st.get("value", {})
-        device, ios_ver = v.get("device"), v.get("os", {}).get("version")
+        if _IS_ANDROID:
+            info = _android().device_info()
+            device = info.get("model")
+            os_label = f"Android {info['android']}" if info.get("android") else None
+        else:
+            _, st = _req("GET", "/status")
+            v = st.get("value", {})
+            device = v.get("device")
+            ios_ver = v.get("os", {}).get("version")
+            os_label = f"iOS {ios_ver}" if ios_ver else None
     except Exception:
         pass
     # Hold the recorder lock across the whole stop -> reset -> start handoff so
@@ -2078,7 +2232,7 @@ def ios_start_run(label: str = "test") -> str:
     with _recorder_lock:
         _stop_sim_recording()
         _run.update(active=True, dir=run_dir, label=label, started=time.time(),
-                    device=device, ios=ios_ver, steps=[], cap_noted=False,
+                    device=device, os=os_label, steps=[], cap_noted=False,
                     recorder=None, recording=None)
         if _IS_SIM:
             # Best-effort: a failed recorder start must never fail the run or
@@ -2624,7 +2778,7 @@ def _render_report(ended: float, clip: str | None = None, clip_note: str = "") -
     title = html.escape(_run["label"] or "test")
     meta = " · ".join(filter(None, [
         f"device: {html.escape(_run['device'])}" if _run["device"] else "",
-        f"iOS {html.escape(_run['ios'])}" if _run["ios"] else "",
+        html.escape(_run["os"]) if _run["os"] else "",
         time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
         f"{ended - started:.1f}s",
         f"{action_steps} steps · {shots} screenshots · {fails} failures",
