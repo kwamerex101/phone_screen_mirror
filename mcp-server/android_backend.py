@@ -28,7 +28,9 @@ TIMEOUT_PROBE = 5
 TIMEOUT_INTERACT = 15
 TIMEOUT_TREE = 30
 
-_DUMP_PATH = "/data/local/tmp/imirror_dump.xml"
+# Per-process path so two server processes sharing one phone do not clobber each
+# other's dump.
+_DUMP_PATH = f"/data/local/tmp/imirror_dump_{os.getpid()}.xml"
 _MAX_URL_LEN = 2000
 
 _KINDS = frozenset({"validation", "not_found", "unreachable", "timeout", "unsupported"})
@@ -67,6 +69,18 @@ class AndroidError(RuntimeError):
 Runner = Callable[[list[str], float], bytes]
 
 
+def _describe_argv(argv: list[str]) -> str:
+    """Name the adb subcommand for messages, e.g. "shell uiautomator". Never the serial."""
+    rest = argv[1:]
+    if rest[:1] == ["-s"]:
+        rest = rest[2:]
+    if not rest:
+        return "adb"
+    if rest[0] in ("shell", "exec-out") and len(rest) > 1 and rest[1].split():
+        return f"{rest[0]} {rest[1].split()[0]}"
+    return rest[0]
+
+
 def subprocess_runner(argv: list[str], timeout: float) -> bytes:
     """Run argv (no shell) and return stdout; map failures to AndroidError."""
     try:
@@ -75,10 +89,13 @@ def subprocess_runner(argv: list[str], timeout: float) -> bytes:
         proc = subprocess.run(argv, capture_output=True, timeout=timeout,
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        raise AndroidError(f"adb timed out after {timeout}s: {' '.join(argv[1:3])}",
+        raise AndroidError(f"adb timed out after {timeout}s: {_describe_argv(argv)}",
                            kind="timeout") from None
     except FileNotFoundError:
         raise AndroidError(_ADB_MISSING_HINT, kind="unreachable") from None
+    except OSError as e:
+        raise AndroidError(f"Could not run adb ({e.__class__.__name__}: {e}). "
+                           + _ADB_MISSING_HINT, kind="unreachable") from None
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", "replace").strip()
         kind = "unreachable" if _DEVICE_ERROR_RE.search(stderr) else "validation"
@@ -191,9 +208,23 @@ class Adb:
         self.runner = runner
         self.serial = _validate_serial(serial) if serial is not None else None
 
+    def _run(self, argv: list[str], timeout: float) -> bytes:
+        """Run argv; replace the device serial with <serial> in any AndroidError, so
+        it never reaches tool output, steps.jsonl or report.html."""
+        try:
+            return self.runner(argv, timeout)
+        except AndroidError as e:
+            if self.serial and self.serial in str(e):
+                raise AndroidError(str(e).replace(self.serial, "<serial>"),
+                                   kind=e.kind) from None
+            raise
+
+    def _scrub(self, text: str) -> str:
+        return text.replace(self.serial, "<serial>") if self.serial else text
+
     def host(self, *args: str, timeout: float) -> bytes:
         """Run a host-side adb command (no -s)."""
-        return self.runner([self.adb_path, *args], timeout)
+        return self._run([self.adb_path, *args], timeout)
 
     def _device_cmd(self, subcommand: str, args: tuple[str, ...], timeout: float) -> bytes:
         if self.serial is None:
@@ -201,7 +232,7 @@ class Adb:
                                kind="validation")
         # args[0] is a literal command name from our code; the rest is quoted.
         command = " ".join([args[0], *(shlex.quote(a) for a in args[1:])]) if args else ""
-        return self.runner([self.adb_path, "-s", self.serial, subcommand, command], timeout)
+        return self._run([self.adb_path, "-s", self.serial, subcommand, command], timeout)
 
     def shell(self, *args: str, timeout: float) -> bytes:
         return self._device_cmd("shell", args, timeout)
@@ -239,13 +270,24 @@ class Adb:
     def screenshot_png(self) -> bytes:
         return self.exec_out("screencap", "-p", timeout=TIMEOUT_TREE)
 
+    def screen_state(self) -> str:
+        """"awake", "asleep" or "locked" (keyguard showing), from `dumpsys power` and
+        `dumpsys window`. Unreadable output counts as awake."""
+        power = self.shell("dumpsys", "power", timeout=TIMEOUT_PROBE).decode("utf-8", "replace")
+        if not parse_awake(power):
+            return "asleep"
+        window = self.shell("dumpsys", "window", timeout=TIMEOUT_PROBE).decode("utf-8", "replace")
+        return "locked" if parse_keyguard_showing(window) else "awake"
+
     def dump_tree_xml(self) -> str:
         """Dump the UI hierarchy via uiautomator, retrying once on an idle-state failure."""
+        detail = ""
         for _ in range(2):
             xml = ""
             try:
                 dumped = self.shell("uiautomator", "dump", _DUMP_PATH,
                                     timeout=TIMEOUT_TREE).decode("utf-8", "replace")
+                detail = dumped
                 # Only the dump command's own output is checked for the idle-state
                 # failure; node text inside the XML may contain the same phrase.
                 if "could not get idle state" not in dumped:
@@ -255,6 +297,7 @@ class Adb:
                 # A non-zero exit from the dump or cat is a failed attempt, not fatal.
                 if e.kind != "validation":
                     raise
+                detail = str(e)
             finally:
                 try:
                     self.shell("rm", "-f", _DUMP_PATH, timeout=TIMEOUT_INTERACT)
@@ -262,17 +305,27 @@ class Adb:
                     pass  # best-effort cleanup must not mask the real result
             if "<hierarchy" in xml:
                 return xml
+        try:
+            state = self.screen_state()
+        except AndroidError:
+            state = "awake"  # the diagnosis is best effort; fall back to the timeout
+        if state != "awake":
+            raise AndroidError(
+                f"The phone screen is {'off' if state == 'asleep' else 'locked'}: wake and "
+                "unlock the phone, then try again.", kind="unreachable")
+        detail = " ".join(self._scrub(detail).split())[:300]
         raise AndroidError(
             "uiautomator could not read the screen (device never went idle). Turn off "
             "animations in Developer options (Window, Transition and Animator duration "
-            "scale) and try again.", kind="timeout")
+            "scale) and try again."
+            + (f" Last output: {detail}" if detail else ""), kind="timeout")
 
     def tap(self, x: float, y: float) -> None:
         self.shell("input", "tap", str(round(x)), str(round(y)), timeout=TIMEOUT_INTERACT)
 
     def swipe(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int) -> None:
         self.shell("input", "swipe", str(round(x1)), str(round(y1)), str(round(x2)),
-                   str(round(y2)), str(round(duration_ms)), timeout=TIMEOUT_INTERACT)
+                   str(round(y2)), str(max(1, round(duration_ms))), timeout=TIMEOUT_INTERACT)
 
     def keyevent(self, name: str) -> None:
         code = self.KEYCODES.get(name)
@@ -465,6 +518,22 @@ def parse_focused_package(text: str) -> str | None:
             if m:
                 return m.group(1)
     return None
+
+
+_WAKEFULNESS_RE = re.compile(r"\bmWakefulness=(\w+)")
+_KEYGUARD_RE = re.compile(r"\b(?:isKeyguardShowing|mShowingLockscreen)=(true|false)")
+
+
+def parse_awake(text: str) -> bool:
+    """False only when `dumpsys power` reports a wakefulness other than Awake.
+    A missing or unreadable field reads as awake."""
+    m = _WAKEFULNESS_RE.search(text)
+    return m is None or m.group(1) == "Awake"
+
+
+def parse_keyguard_showing(text: str) -> bool:
+    """True when `dumpsys window` says the keyguard (lock screen) is showing."""
+    return any(v == "true" for v in _KEYGUARD_RE.findall(text))
 
 
 def parse_getprop(text: str) -> dict[str, str]:

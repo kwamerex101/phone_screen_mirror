@@ -1,0 +1,8 @@
+    mAwake=true mScreenOnEarly=true mScreenOnFully=true
+    mKeyguardDrawComplete=true mWindowManagerDrawComplete=true
+    mHdmiPlugged=false
+    mLastBehavior=SHOW_TRANSIENT_BARS_BY_SWIPE
+    mShowingDream=false mDreamingLockscreen=false
+    mStatusBar=Window{3f30808 u0 StatusBar}
+    mExpandedPanel=Window{6cdf96b u0 NotificationShade}
+    isKeyguardShowing=false

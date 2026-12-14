@@ -1000,11 +1000,17 @@ def ios_status() -> str:
     MCP server's version). Call this first if other tools fail — a not-ready/
     unreachable result means the iMirror app isn't running or its health dot isn't
     green yet. On Android it reports the adb-connected device instead, with
-    coordinate_unit "pixels" and the list of supported capabilities.
+    coordinate_unit "pixels", the list of supported capabilities and a `screen` field
+    ("awake", "asleep" or "locked"; taps and swipes on a sleeping phone still report
+    success, so check it before a run).
     """
     if _IS_ANDROID:
         adb = _android()
         info = _android_call(adb.device_info)
+        try:
+            screen = adb.screen_state()
+        except android_backend.AndroidError:
+            screen = "unknown"
         return json.dumps({
             "ready": True,
             "platform": "android",
@@ -1013,6 +1019,7 @@ def ios_status() -> str:
             "device": info.get("model"),
             "manufacturer": info.get("manufacturer"),
             "serial": adb.serial,
+            "screen": screen,
             "adb_path": adb.adb_path,
             "coordinate_unit": "pixels",
             "capabilities": [n for n in TOOL_NAMES
@@ -1407,7 +1414,7 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
     Read-only: does not take the gesture lock, so it's safe to call alongside
     other read tools. Each poll is a full compact-tree read (the same heavy
     /source call ios_source makes), so a long timeout_s here means real
-    device round-trips — call it deliberately, not in a tight loop.
+    device round-trips — call it deliberately, not in a tight loop. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     start = time.monotonic()
     deadline = start + max(0.0, timeout_s)
@@ -1565,6 +1572,7 @@ def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
     present. Returns JSON {"found": true, "swipes": n} as soon as it appears, or
     raises if it never does. Use to bring a known row/button into view before
     tapping it. Each step waits `settle_ms` so the check sees a settled screen.
+    On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     cap = min(max_swipes, 20)
     if max_swipes > 20:
@@ -1650,7 +1658,7 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
     titled "Settings"). `retries` re-attempts the find (with `retry_delay_s`
     between) to absorb a slow-appearing element; default 0 keeps single-shot
     behavior. Fails with a clear message if no matching element is found — fall
-    back to ios_source to inspect, or ios_tap with coordinates.
+    back to ios_source to inspect, or ios_tap with coordinates. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     attempt = 0
     any_clean = False
@@ -1689,7 +1697,7 @@ def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
     so later taps don't race the UI. Raises if the element never appears in
     time — the error message appends a compact-tree snapshot of what was
     actually on screen (first ~10 lines) so a loose selector is debuggable
-    without a follow-up ios_source call.
+    without a follow-up ios_source call. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -1801,7 +1809,9 @@ def ios_activate_app(bundle_id: str) -> str:
 def ios_app_state(bundle_id: str) -> str:
     """Report an app's running state as JSON: not-installed / not-running /
     background / foreground (WDA numeric code included). On Android the code
-    follows the same scale: 0, 1, 3 and 4 respectively."""
+    follows the same scale: 0, 1, 3 and 4 respectively. On Android a helper package
+    in front (for example com.android.settings.intelligence during a Settings
+    search) makes the main app report background or not-running."""
     if _IS_ANDROID:
         state = _android_call(lambda: _android().app_state(bundle_id))
         code = {"not-installed": 0, "not-running": 1, "background": 3,
@@ -2332,7 +2342,7 @@ def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
 
     Polls up to `timeout_s`. Records a PASS note on success; on timeout the
     @_recorded decorator logs the fail step (with a structured verdict) when
-    this raises. Raises on failure.
+    this raises. Raises on failure. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -2362,7 +2372,7 @@ def ios_assert_not_visible(text: str, timeout_s: float = 3.0) -> str:
 
     Polls up to `timeout_s` for the element to disappear. Records a PASS note
     on success; on timeout the @_recorded decorator logs the fail step (with
-    a structured verdict) when this raises. Raises on failure.
+    a structured verdict) when this raises. Raises on failure. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -2596,7 +2606,8 @@ def _make_timelapse(fmt: str) -> tuple[str | None, str]:
 
 
 def _ffmpeg(args: list[str]) -> None:
-    subprocess.run(["ffmpeg", "-y", *args], check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", *args], check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL)
 
 
 def _screenshot_img(name: str, alt: str) -> str:

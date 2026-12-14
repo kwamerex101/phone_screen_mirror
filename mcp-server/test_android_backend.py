@@ -689,7 +689,7 @@ def test_set_orientation_invalid():
 
 
 IDLE_ERR = b"ERROR: could not get idle state.\n"
-DUMP_CMD = "uiautomator dump /data/local/tmp/imirror_dump.xml"
+DUMP_CMD = f"uiautomator dump {ab._DUMP_PATH}"
 
 
 def test_dump_tree_retries_once_then_errors():
@@ -699,9 +699,10 @@ def test_dump_tree_retries_once_then_errors():
         adb.dump_tree_xml()
     assert ei.value.kind == "timeout"
     assert "animations" in str(ei.value)
+    assert "could not get idle state" in str(ei.value)
     dumps = [c for c in r.calls if DUMP_CMD in c[4]]
     assert len(dumps) == 2
-    removals = [c for c in r.calls if c[4] == "rm -f /data/local/tmp/imirror_dump.xml"]
+    removals = [c for c in r.calls if c[4] == f"rm -f {ab._DUMP_PATH}"]
     assert len(removals) == 2
 
 
@@ -722,7 +723,7 @@ def test_dump_tree_second_attempt_succeeds():
     r = Seq([])
     assert ab.Adb("/adb", r, "SER1").dump_tree_xml() == xml
     assert [c[3:] for c in r.calls if c[3] == "exec-out"] == [
-        ["exec-out", "cat /data/local/tmp/imirror_dump.xml"]]
+        ["exec-out", f"cat {ab._DUMP_PATH}"]]
     assert sum(1 for c in r.calls if c[4].startswith("rm")) == 2
 
 
@@ -1418,3 +1419,178 @@ def test_android_run_sequence_never_reaches_wda(amod, tmp_path, monkeypatch):
         {"action": "tap", "x": 10, "y": 20},
     ]))
     assert out["ok"] is True, out
+
+
+# ---- final fix wave ----
+
+def test_dump_path_includes_pid():
+    import os
+    assert ab._DUMP_PATH == f"/data/local/tmp/imirror_dump_{os.getpid()}.xml"
+
+
+AWAKE_POWER = fixture_text("dumpsys_power_awake.txt").encode()
+UNLOCKED_WINDOW = fixture_text("dumpsys_window_keyguard_hidden.txt").encode()
+
+
+def test_parse_awake_and_keyguard_fixtures():
+    assert ab.parse_awake(AWAKE_POWER.decode()) is True
+    assert ab.parse_keyguard_showing(UNLOCKED_WINDOW.decode()) is False
+
+
+def test_parse_awake_variants_and_tolerance():
+    assert ab.parse_awake(AWAKE_POWER.decode().replace("Awake", "Asleep")) is False
+    assert ab.parse_awake(AWAKE_POWER.decode().replace("Awake", "Dozing")) is False
+    assert ab.parse_awake("") is True
+    assert ab.parse_awake("unrelated output") is True
+
+
+def test_parse_keyguard_variants_and_tolerance():
+    shown = UNLOCKED_WINDOW.decode().replace("isKeyguardShowing=false", "isKeyguardShowing=true")
+    assert ab.parse_keyguard_showing(shown) is True
+    assert ab.parse_keyguard_showing("mShowingLockscreen=true") is True
+    assert ab.parse_keyguard_showing("mShowingLockscreen=false") is False
+    assert ab.parse_keyguard_showing("") is False
+
+
+def _screen_adb(power: bytes, window: bytes = UNLOCKED_WINDOW):
+    return adb_at({"dumpsys power": power, "dumpsys window": window})
+
+
+def test_screen_state_awake():
+    adb, r = _screen_adb(AWAKE_POWER)
+    assert adb.screen_state() == "awake"
+
+
+def test_screen_state_asleep_skips_window_dump():
+    adb, r = _screen_adb(AWAKE_POWER.replace(b"Awake", b"Asleep"))
+    assert adb.screen_state() == "asleep"
+    assert all("dumpsys window" not in c[4] for c in r.calls)
+
+
+def test_screen_state_locked():
+    adb, _ = _screen_adb(AWAKE_POWER, UNLOCKED_WINDOW.replace(b"isKeyguardShowing=false",
+                                                              b"isKeyguardShowing=true"))
+    assert adb.screen_state() == "locked"
+
+
+@pytest.mark.parametrize("power,window,want", [
+    (AWAKE_POWER.replace(b"Awake", b"Asleep"), UNLOCKED_WINDOW, "off"),
+    (AWAKE_POWER, UNLOCKED_WINDOW.replace(b"isKeyguardShowing=false",
+                                          b"isKeyguardShowing=true"), "locked"),
+])
+def test_dump_tree_failure_on_sleeping_or_locked_phone_is_unreachable(power, window, want):
+    r = ScriptRunner([("uiautomator", IDLE_ERR), ("dumpsys power", power),
+                      ("dumpsys window", window)])
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", r, "SER1").dump_tree_xml()
+    assert ei.value.kind == "unreachable"
+    assert "wake and unlock the phone" in str(ei.value)
+    assert want in str(ei.value)
+
+
+def test_dump_tree_failure_awake_includes_scrubbed_output():
+    out = b"ERROR: could not get idle state. SER1 busy\n" + b"x" * 1000
+    r = ScriptRunner([("uiautomator", out), ("dumpsys power", AWAKE_POWER),
+                      ("dumpsys window", UNLOCKED_WINDOW)])
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", r, "SER1").dump_tree_xml()
+    msg = str(ei.value)
+    assert ei.value.kind == "timeout"
+    assert "animations" in msg and "Last output: ERROR: could not get idle state" in msg
+    assert "SER1" not in msg and "<serial>" in msg
+    assert len(msg) < 700
+
+
+def test_dump_tree_diagnosis_failure_falls_back_to_timeout():
+    r = ScriptRunner([("uiautomator", IDLE_ERR),
+                      ("dumpsys power", ab.AndroidError("offline", kind="unreachable"))])
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", r, "SER1").dump_tree_xml()
+    assert ei.value.kind == "timeout"
+
+
+def test_dump_tree_validation_failure_detail_is_kept():
+    r = ScriptRunner([("uiautomator", ab.AndroidError("adb failed (exit 1): boom", kind="validation")),
+                      ("dumpsys power", AWAKE_POWER), ("dumpsys window", UNLOCKED_WINDOW)])
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", r, "SER1").dump_tree_xml()
+    assert ei.value.kind == "timeout" and "boom" in str(ei.value)
+
+
+def test_runner_timeout_message_names_subcommand_not_serial(monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="adb", timeout=1)
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.subprocess_runner(["/adb", "-s", "SECRETSER", "shell", "uiautomator dump /x"], 1)
+    assert "shell uiautomator" in str(ei.value)
+    assert "SECRETSER" not in str(ei.value) and "-s" not in str(ei.value)
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.subprocess_runner(["/adb", "devices"], 1)
+    assert "devices" in str(ei.value)
+
+
+def test_adb_scrubs_serial_from_runner_errors(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 1, b"", b"error: device 'SER1' not found\n"))
+    adb = ab.Adb("/adb", ab.subprocess_runner, "SER1")
+    for call in (lambda: adb.shell("ls", timeout=1), lambda: adb.exec_out("ls", timeout=1),
+                 lambda: adb.host("-s", "SER1", "get-state", timeout=1)):
+        with pytest.raises(ab.AndroidError) as ei:
+            call()
+        assert ei.value.kind == "unreachable"
+        assert "<serial>" in str(ei.value) and "SER1" not in str(ei.value)
+
+
+def test_adb_scrubs_serial_from_timeout(monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="adb", timeout=1)
+    monkeypatch.setattr(subprocess, "run", boom)
+    adb = ab.Adb("/adb", ab.subprocess_runner, "SER1")
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.shell("uiautomator", "dump", timeout=1)
+    assert ei.value.kind == "timeout" and "SER1" not in str(ei.value)
+
+
+def test_runner_maps_oserror_to_unreachable(monkeypatch):
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(subprocess, "run", denied)
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.subprocess_runner(["/adb", "devices"], 1)
+    assert ei.value.kind == "unreachable"
+    assert "PermissionError" in str(ei.value) and "adb" in str(ei.value)
+
+
+def test_swipe_duration_clamped_to_one():
+    adb, r = adb_at()
+    adb.swipe(10, 20, 30, 40, 0)
+    adb.swipe(10, 20, 30, 40, -5)
+    assert [c[4] for c in r.calls] == ["input swipe 10 20 30 40 1"] * 2
+
+
+def test_android_status_reports_screen(amod):
+    _fake_android(amod, {"dumpsys power": AWAKE_POWER, "dumpsys window": UNLOCKED_WINDOW})
+    assert json.loads(amod.ios_status())["screen"] == "awake"
+    _fake_android(amod, {"dumpsys power": AWAKE_POWER.replace(b"Awake", b"Asleep")})
+    assert json.loads(amod.ios_status())["screen"] == "asleep"
+
+
+def test_android_status_screen_unknown_when_probe_fails(amod):
+    adb = _fake_android(amod)
+
+    def boom():
+        raise ab.AndroidError("offline", kind="unreachable")
+    adb.screen_state = boom
+    assert json.loads(amod.ios_status())["screen"] == "unknown"
+
+
+def test_ffmpeg_has_no_stdin(imod, monkeypatch):
+    seen = {}
+
+    def fake(argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+    monkeypatch.setattr(imod.subprocess, "run", fake)
+    imod._ffmpeg(["out.gif"])
+    assert seen["kw"]["stdin"] is imod.subprocess.DEVNULL
+    assert "-nostdin" in seen["argv"] and seen["argv"][-1] == "out.gif"
