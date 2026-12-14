@@ -51,7 +51,7 @@ public enum AndroidDeviceList {
 
     /// Phase 1 `_validate_serial`: a plain serial, or `host:port` with a loopback host.
     static func isUsableSerial(_ serial: String) -> Bool {
-        if serial.contains("._adb-tls-") || serial.hasSuffix("._tcp") || serial.hasPrefix("[") { return false }
+        if serial.contains("._adb-tls-") || serial.contains("._tcp") || serial.hasPrefix("[") { return false }
         guard serial.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:\-]*$"#, options: .regularExpression) != nil else {
             return false
         }

@@ -34,6 +34,7 @@ final class AndroidDeviceListTests: XCTestCase {
         List of devices attached
         adb-XXXX._adb-tls-connect._tcp\tdevice product:a model:A device:a transport_id:3
         foo._adb._tcp\tdevice
+        adb-LEGACY._adb._tcp.\tdevice
         10.0.0.5:5555\tdevice product:a model:B device:a transport_id:4
         127.0.0.1:5555\tdevice product:a model:Local device:a transport_id:5
         emulator-5554\tdevice product:sdk model:sdk_gphone device:g transport_id:6
