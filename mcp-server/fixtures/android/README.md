@@ -20,7 +20,7 @@ Real, unedited adb output captured from a physical device, used by the unit test
 | `getprop.txt` | `adb exec-out getprop`, trimmed to `ro.product.model`, `ro.product.manufacturer`, `ro.build.version.release`, `ro.build.version.sdk` |
 | `ui_list.xml` | `uiautomator dump` of the Settings app, portrait (`rotation="0"`) |
 | `ui_landscape.xml` | `uiautomator dump` of Settings, landscape (`rotation="1"`) |
-| `ui_permission_dialog.xml` | Not yet captured. The runtime permission dialog capture follows in a later commit. |
+| `ui_permission_dialog.xml` | `uiautomator dump` of a runtime permission prompt: "Allow YouTube to send you notifications?" (notification permission), package `com.google.android.permissioncontroller`, buttons `Allow` (`permission_allow_button`) and `Don't allow` (`permission_deny_button`) |
 
 ## Notes
 
