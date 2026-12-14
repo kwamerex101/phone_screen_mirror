@@ -386,9 +386,9 @@ the camera entitlement (and signs the nested go-ios), ready for notarization:
 
 ```bash
 # one-time:
-xcrun notarytool store-credentials imirror --apple-id <id> --team-id <TEAMID> --password <app-pw>
+xcrun notarytool store-credentials ListenToMe --apple-id <apple-id> --team-id 6697RW78AJ   # prompts for the app-specific password
 # then:
-NOTARY_PROFILE=imirror ./scripts/package.sh   # signs, notarizes, staples
+NOTARY_PROFILE=ListenToMe ./scripts/package.sh   # signs, notarizes, staples
 ```
 
 Without that cert it ad-hoc signs (runs locally; other Macs show a Gatekeeper

@@ -11,12 +11,12 @@
 #
 # Usage:
 #   ./scripts/package.sh                 # auto-detect signing identity
-#   NOTARY_PROFILE=imirror ./scripts/package.sh   # also notarize + staple
+#   NOTARY_PROFILE=ListenToMe ./scripts/package.sh   # also notarize + staple
 #   WITH_WDA=build/WebDriverAgent.ipa ./scripts/package.sh
 #
 # One-time notary profile setup (per machine):
-#   xcrun notarytool store-credentials imirror \
-#       --apple-id you@example.com --team-id HOMEKARETEAMID --password <app-specific-pw>
+#   xcrun notarytool store-credentials ListenToMe \
+#       --apple-id <apple-id> --team-id 6697RW78AJ   (prompts for the app-specific password)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
