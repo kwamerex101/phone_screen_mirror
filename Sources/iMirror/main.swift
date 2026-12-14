@@ -2646,7 +2646,8 @@ extension AppDelegate {
         androidActiveStatusLabel.isHidden = !targets.isAndroidActive
         androidActiveStatusLabel.stringValue = AndroidStatusText.settingsLine(for: androidStatus, model: androidModel)
         if let adb = AndroidMirrorController.defaultResolveAdb() {
-            androidAdbLabel.stringValue = "Mirroring uses adb at \(adb)"
+            // Tilde form: shorter, and keeps the account name out of screenshots.
+            androidAdbLabel.stringValue = "Mirroring uses adb at \((adb as NSString).abbreviatingWithTildeInPath)"
         } else {
             androidAdbLabel.stringValue = AndroidStatusText.adbMissing
         }
