@@ -49,7 +49,8 @@ _SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]*")
 # Device-level adb failures only. Shell-command errors such as
 # "sh: foo: inaccessible or not found" must not match.
 _DEVICE_ERROR_RE = re.compile(
-    r"error: device .* not found|device offline|no devices/emulators found|unauthorized",
+    r"error: device .* not found|device offline|no devices/emulators found|unauthorized"
+    r"|error: closed|cannot connect to daemon",
     re.IGNORECASE)
 
 
@@ -245,6 +246,8 @@ class Adb:
             try:
                 dumped = self.shell("uiautomator", "dump", _DUMP_PATH,
                                     timeout=TIMEOUT_TREE).decode("utf-8", "replace")
+                # Only the dump command's own output is checked for the idle-state
+                # failure; node text inside the XML may contain the same phrase.
                 if "could not get idle state" not in dumped:
                     xml = self.exec_out("cat", _DUMP_PATH,
                                         timeout=TIMEOUT_TREE).decode("utf-8", "replace")
@@ -257,7 +260,7 @@ class Adb:
                     self.shell("rm", "-f", _DUMP_PATH, timeout=TIMEOUT_INTERACT)
                 except AndroidError:
                     pass  # best-effort cleanup must not mask the real result
-            if "<hierarchy" in xml and "could not get idle state" not in xml:
+            if "<hierarchy" in xml:
                 return xml
         raise AndroidError(
             "uiautomator could not read the screen (device never went idle). Turn off "
@@ -296,7 +299,21 @@ class Adb:
         return text.replace(" ", "%s")
 
     def input_text(self, text: str) -> None:
-        self.shell("input", "text", self.escape_input_text(text), timeout=TIMEOUT_INTERACT)
+        """Type text. `input text` turns every literal "%s" into a space and has no
+        escape, so text is split between the "%" and the "s" of each literal "%s" and
+        sent as consecutive calls. A trailing "%" in a chunk types a plain "%"."""
+        chunks: list[str] = []
+        rest = text
+        while True:
+            i = rest.find("%s")
+            if i < 0:
+                chunks.append(rest)
+                break
+            chunks.append(rest[:i + 1])
+            rest = rest[i + 1:]
+        escaped = [self.escape_input_text(c) for c in chunks]  # validate all before typing
+        for chunk in escaped:
+            self.shell("input", "text", chunk, timeout=TIMEOUT_INTERACT)
 
     def launch(self, pkg: str) -> None:
         validate_package(pkg)

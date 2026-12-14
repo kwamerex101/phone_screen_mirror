@@ -761,3 +761,57 @@ def test_device_info_one_getprop_call():
     assert adb.device_info() == {
         "model": "SM-A546E", "manufacturer": "samsung", "android": "17", "sdk": "37"}
     assert r.calls == [["/adb", "-s", "SER1", "shell", "getprop"]]
+
+
+# ---- review round 1 ----
+
+def test_input_text_literal_percent_s_is_split():
+    adb, r = adb_at()
+    adb.input_text("100%sure")
+    assert [c[4] for c in r.calls] == ["input text 100%", "input text sure"]
+
+
+def test_input_text_percent_without_s_is_single_call():
+    adb, r = adb_at()
+    adb.input_text("50% off")
+    assert [shlex.split(c[4]) for c in r.calls] == [["input", "text", "50%%soff"]]
+
+
+def test_input_text_several_percent_s():
+    adb, r = adb_at()
+    adb.input_text("a%sb%s c%s")
+    assert [shlex.split(c[4])[2] for c in r.calls] == ["a%", "sb%", "s%sc%", "s"]
+
+
+def test_input_text_validates_before_typing_any_chunk():
+    adb, r = adb_at()
+    with pytest.raises(ab.AndroidError):
+        adb.input_text("ok%sé")
+    assert r.calls == []
+
+
+def test_vanished_device_is_unreachable_not_not_installed(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 1, b"", b"error: closed\n"))
+    adb = ab.Adb("/adb", ab.subprocess_runner, "SER1")
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.app_state("com.android.settings")
+    assert ei.value.kind == "unreachable"
+
+
+@pytest.mark.parametrize("stderr", [b"error: closed\n",
+                                    b"cannot connect to daemon at tcp:5037\n"])
+def test_runner_connection_loss_is_unreachable(monkeypatch, stderr):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 1, b"", stderr))
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.subprocess_runner(["adb", "x"], 1)
+    assert ei.value.kind == "unreachable"
+
+
+def test_dump_tree_phrase_inside_xml_is_not_a_failure():
+    xml = ('<?xml version="1.0"?><hierarchy rotation="0"><node text="could not get '
+           'idle state" bounds="[0,0][10,10]"/></hierarchy>')
+    r = ScriptRunner([("cat", xml.encode()), ("uiautomator", b"UI hierarchy dumped\n")])
+    assert ab.Adb("/adb", r, "SER1").dump_tree_xml() == xml
+    assert sum(1 for c in r.calls if c[4].startswith("uiautomator")) == 1
