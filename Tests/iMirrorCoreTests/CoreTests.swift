@@ -284,6 +284,31 @@ final class MCPProfileTests: XCTestCase {
         XCTAssertEqual(MCPProfile.simulator.env["IMIRROR_TARGET"], "simulator")
         XCTAssertEqual(MCPProfile.simulator.env["IMIRROR_WDA"], "http://127.0.0.1:8201")
     }
+
+    func testAndroidProfile() {
+        XCTAssertEqual(MCPProfile.android.serverName, "imirror-android")
+        XCTAssertEqual(MCPProfile.android.env["IMIRROR_TARGET"], "android")
+    }
+
+    func testAdbPathOrder() {
+        let home = "/Users/me"
+        XCTAssertEqual(MCPProfile.adbPath(isExecutable: { $0 == "/usr/local/bin/adb" }, home: home),
+                       "/usr/local/bin/adb")
+        XCTAssertEqual(MCPProfile.adbPath(isExecutable: { _ in true }, home: home),
+                       "/opt/homebrew/bin/adb")
+        XCTAssertEqual(MCPProfile.adbPath(
+            isExecutable: { $0 == "/Users/me/Library/Android/sdk/platform-tools/adb" }, home: home),
+            "/Users/me/Library/Android/sdk/platform-tools/adb")
+        XCTAssertNil(MCPProfile.adbPath(isExecutable: { _ in false }, home: home))
+    }
+
+    func testWithEnvMerges() {
+        let p = MCPProfile.android.withEnv(["IMIRROR_ADB": "/x/adb"])
+        XCTAssertEqual(p.serverName, "imirror-android")
+        XCTAssertEqual(p.env["IMIRROR_TARGET"], "android")
+        XCTAssertEqual(p.env["IMIRROR_ADB"], "/x/adb")
+        XCTAssertNil(MCPProfile.android.env["IMIRROR_ADB"])
+    }
 }
 
 final class SimctlParsingTests: XCTestCase {

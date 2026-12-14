@@ -346,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private var settingsBuilt = false
     private let deviceMCP = MCPSectionUI(profile: .device, noun: "")
     private let simMCP = MCPSectionUI(profile: .simulator, noun: " (sim)")
+    private let androidMCP = MCPSectionUI(profile: .android, noun: " (Android)")
     private let simController = SimulatorController()
     private var simDevices: [SimDevice] = []
     private let simPicker = NSPopUpButton()
@@ -1792,6 +1793,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         simController.onState = { [weak self] state in self?.renderSimState(state) }
         refreshSimulators()
         simMCP.refresh(updateLabel: true)
+
+        // Android section — install imirror-android (drives a device over adb).
+        let androidSep = NSBox(); androidSep.boxType = .separator
+        androidSep.translatesAutoresizingMaskIntoConstraints = false
+        androidSep.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
+        stack.addArrangedSubview(androidSep)
+
+        let androidTitle = NSTextField(labelWithString: "Android")
+        androidTitle.font = .boldSystemFont(ofSize: 12)
+        stack.addArrangedSubview(androidTitle)
+
+        for v in androidMCP.views() { stack.addArrangedSubview(v) }
+        androidMCP.refresh(updateLabel: true)
 
         // Version footer.
         let verSep = NSBox(); verSep.boxType = .separator
