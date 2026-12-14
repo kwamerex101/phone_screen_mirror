@@ -365,6 +365,12 @@ class Adb:
                                kind="validation")
         self.host("-s", self.serial, "install", "-r", path, timeout=TIMEOUT_TREE)
 
+    def auto_rotate(self) -> bool:
+        """True when the device rotates with its sensor (accelerometer_rotation is 1)."""
+        out = self.shell("settings", "get", "system", "accelerometer_rotation",
+                         timeout=TIMEOUT_PROBE)
+        return out.decode("utf-8", "replace").strip() == "1"
+
     def set_orientation(self, value: str) -> None:
         value = value.upper() if isinstance(value, str) else value
         if value == "AUTO":

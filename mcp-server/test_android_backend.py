@@ -958,3 +958,192 @@ def test_android_build_failure_is_tool_error(amod, monkeypatch):
         amod._android()
     assert ei.value.error_kind == "not_found"
     assert amod._adb is None
+
+
+# ---- Android primitives: input, apps, screenshot, orientation ----
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png-body"
+
+
+def _calls(adb) -> list[str]:
+    return [c[4] if c[3] == "shell" else " ".join(c[3:]) for c in adb.runner.calls]
+
+
+def _start_run(m, tmp_path):
+    m._run.update(active=True, dir=str(tmp_path), label="t", steps=[])
+
+
+def test_auto_rotate_reads_setting():
+    adb, r = make_adb({"settings get": b"1\n"}, "SER1")
+    assert adb.auto_rotate() is True
+    assert r.calls == [["/adb", "-s", "SER1", "shell",
+                        "settings get system accelerometer_rotation"]]
+    adb, _ = make_adb({"settings get": b"0\n"}, "SER1")
+    assert adb.auto_rotate() is False
+    adb, _ = make_adb({"settings get": b"null\n"}, "SER1")
+    assert adb.auto_rotate() is False
+
+
+def test_android_tap_records_and_sends(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    assert amod.ios_tap(540.4, 1199.6) == "tapped (540.4, 1199.6)"
+    assert "input tap 540 1200" in _calls(adb)
+    assert [(s["action"], s["detail"]) for s in amod._run["steps"]] == [
+        ("tap", "(540.4, 1199.6)")]
+
+
+def test_android_swipe_passes_duration(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    amod.ios_swipe(100, 900, 100, 300, duration_ms=450)
+    assert "input swipe 100 900 100 300 450" in _calls(adb)
+    assert amod._run["steps"][-1]["action"] == "swipe"
+
+
+def test_android_scroll_uses_pixel_geometry(amod, tmp_path):
+    adb = _fake_android(amod, {"wm size": b"Physical size: 1080x2400\n"})
+    _start_run(amod, tmp_path)
+    out = json.loads(amod.ios_scroll("down", distance_pct=40, duration_ms=300,
+                                     settle_ms=0))
+    swipes = [c for c in _calls(adb) if c.startswith("input swipe")]
+    assert len(swipes) == 1
+    _, _, x1, y1, x2, y2, dur = swipes[0].split()
+    assert 0 <= int(y1) <= 2400 and 0 <= int(y2) <= 2400
+    assert int(y2) < int(y1)  # finger moves up to reveal content below
+    assert dur == "300"
+    assert out["from_pt"][1] > out["to_pt"][1]
+    assert amod._run["steps"][-1]["action"] == "scroll"
+
+
+def test_android_type_ascii_only(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    assert amod.ios_type("hi there") == "typed 8 char(s)"
+    assert "input text hi%sthere" in _calls(adb)
+    assert amod._run["steps"][-1]["action"] == "type"
+    before = len(adb.runner.calls)
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_type("café")
+    assert str(ei.value).endswith("[kind=validation]")
+    assert len(adb.runner.calls) == before
+
+
+def test_android_press_back(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    assert amod.ios_press_button("back") == "pressed back"
+    assert "input keyevent 4" in _calls(adb)
+    assert amod._run["steps"][-1]["action"] == "press_button"
+
+
+def test_android_press_button_unknown(amod):
+    _fake_android(amod)
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_press_button("nope")
+    msg = str(ei.value)
+    assert "appSwitch" in msg and "back" in msg and msg.endswith("[kind=validation]")
+
+
+def test_ios_press_button_set_unchanged(imod):
+    with pytest.raises(RuntimeError, match="home"):
+        imod.ios_press_button("back")
+
+
+def test_android_orientation_auto(amod, tmp_path):
+    adb = _fake_android(amod, {"settings get": b"1\n"})
+    _start_run(amod, tmp_path)
+    amod._window_cache.update(size=(1.0, 2.0), t=9e12)
+    out = json.loads(amod.ios_orientation("auto"))
+    assert out == {"orientation": "PORTRAIT", "auto_rotate": True}
+    assert "settings put system accelerometer_rotation 1" in _calls(adb)
+    assert amod._window_cache["size"] is None
+    assert amod._run["steps"][-1]["action"] == "orientation"
+
+
+def test_android_orientation_landscape_and_read(amod):
+    adb = _fake_android(amod, {"dumpsys display": fixture_text(
+        "dumpsys_display_landscape.txt").encode(), "settings get": b"0\n"})
+    out = json.loads(amod.ios_orientation("landscape"))
+    assert out == {"orientation": "LANDSCAPE", "auto_rotate": False}
+    assert "settings put system user_rotation 1" in _calls(adb)
+    n = len(adb.runner.calls)
+    amod.ios_orientation()
+    assert not any("settings put" in c for c in _calls(adb)[n:])
+
+
+def test_android_orientation_invalid(amod):
+    _fake_android(amod)
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_orientation("sideways")
+    assert str(ei.value).endswith("[kind=validation]")
+
+
+def test_android_launch_and_state(amod, tmp_path):
+    adb = _fake_android(amod, {
+        "pm path": b"package:/data/app/base.apk\n", "pidof": b"4242\n",
+        "dumpsys window": fixture_text("dumpsys_window_focus.txt").encode()})
+    _start_run(amod, tmp_path)
+    assert amod.ios_launch_app("com.android.settings") == "launched com.android.settings"
+    assert any(c.startswith("monkey -p com.android.settings") for c in _calls(adb))
+    assert amod.ios_activate_app("com.android.settings") == "activated com.android.settings"
+    assert amod.ios_terminate_app("com.android.settings") == "terminated com.android.settings"
+    assert "am force-stop com.android.settings" in _calls(adb)
+    assert json.loads(amod.ios_app_state("com.android.settings")) == {
+        "bundleId": "com.android.settings", "state": "foreground", "code": 4}
+    assert [s["action"] for s in amod._run["steps"]] == [
+        "launch_app", "activate_app", "terminate_app", "app_state"]
+
+
+def test_android_app_state_codes(amod):
+    _fake_android(amod)  # pm path empty -> not-installed
+    assert json.loads(amod.ios_app_state("com.x.y")) == {
+        "bundleId": "com.x.y", "state": "not-installed", "code": 0}
+    _fake_android(amod, {"pm path": b"package:/a.apk\n"})  # pidof empty
+    assert json.loads(amod.ios_app_state("com.x.y"))["code"] == 1
+    _fake_android(amod, {"pm path": b"package:/a.apk\n", "pidof": b"7\n",
+                         "dumpsys window": fixture_text("dumpsys_window_focus.txt").encode()})
+    assert json.loads(amod.ios_app_state("com.x.y")) == {
+        "bundleId": "com.x.y", "state": "background", "code": 3}
+
+
+def test_android_open_url(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    assert amod.ios_open_url("https://example.com/a") == "opened https://example.com/a"
+    assert any(c.startswith("am start -a android.intent.action.VIEW -d")
+               and "https://example.com/a" in c for c in _calls(adb))
+    assert amod._run["steps"][-1]["action"] == "open_url"
+
+
+def test_android_install_apk(amod, tmp_path):
+    adb = _fake_android(amod)
+    _start_run(amod, tmp_path)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"x")
+    assert amod.ios_install_app(str(apk)) == "installed app.apk"
+    assert adb.runner.calls[-1] == ["/fake/adb", "-s", SERIAL, "install", "-r", str(apk)]
+    assert amod._run["steps"][-1]["action"] == "install_app"
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_install_app(str(tmp_path / "missing.apk"))
+    assert str(ei.value).endswith("[kind=validation]")
+
+
+def test_android_clipboard_unsupported(amod):
+    _fake_android(amod)
+    for call in (lambda: amod.ios_clipboard_get(), lambda: amod.ios_clipboard_set("x")):
+        with pytest.raises(amod.MCPToolError) as ei:
+            call()
+        assert "scrcpy channel" in str(ei.value)
+        assert str(ei.value).endswith("[kind=unsupported]")
+
+
+def test_android_screenshot_png_recorded(amod, tmp_path):
+    adb = _fake_android(amod, {"screencap": PNG})
+    _start_run(amod, tmp_path)
+    img = amod.ios_screenshot()
+    assert img.data == PNG and img._format == "png"
+    assert "screencap -p" in _calls(adb)[-1]
+    step = amod._run["steps"][-1]
+    assert step["action"] == "screenshot" and step["screenshot"].endswith(".png")
+    assert (tmp_path / step["screenshot"]).read_bytes() == PNG

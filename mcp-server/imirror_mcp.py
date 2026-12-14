@@ -628,6 +628,9 @@ def _scroll_geom(direction: str, distance_pct: float,
 def _scroll_once(direction: str, distance_pct: float, x_pct: float,
                  y_pct: float, duration_ms: int) -> tuple[float, float, float, float, float]:
     fx, fy, tx, ty, dist = _scroll_geom(direction, distance_pct, x_pct, y_pct)
+    if _IS_ANDROID:
+        _android_call(lambda: _android().swipe(fx, fy, tx, ty, max(1, duration_ms)))
+        return fx, fy, tx, ty, dist
     _gesture([
         {"type": "pointerMove", "duration": 0, "x": fx, "y": fy},
         {"type": "pointerDown", "button": 0},
@@ -1112,9 +1115,12 @@ def ios_screenshot() -> Image:
 
     Returns a full-resolution device screenshot. Needs no macOS Screen Recording
     permission (the frame comes from WebDriverAgent, not a Mac screen capture).
-    Use it to see the device state before/after an action.
+    Use it to see the device state before/after an action. On Android the PNG
+    comes from `adb exec-out screencap -p`.
     """
-    if _IS_SIM:
+    if _IS_ANDROID:
+        data = _android_call(lambda: _android().screenshot_png())
+    elif _IS_SIM:
         _sim_udid()
         try:
             data = _screenshot_bytes_simctl()
@@ -1332,13 +1338,17 @@ def ios_tap(x: float, y: float, settle_ms: int = 0) -> str:
     ios_screenshot / ios_source needs a stable frame (e.g. a tap that triggers a
     quick transition animation). It is a blind sleep, not a real settle check —
     to wait until the screen actually stops changing, use ios_await_idle instead.
+    On Android, x and y are device pixels.
     """
-    _gesture([
-        {"type": "pointerMove", "duration": 0, "x": x, "y": y},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pause", "duration": 40},
-        {"type": "pointerUp", "button": 0},
-    ])
+    if _IS_ANDROID:
+        _android_call(lambda: _android().tap(x, y))
+    else:
+        _gesture([
+            {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 40},
+            {"type": "pointerUp", "button": 0},
+        ])
     if settle_ms > 0:
         time.sleep(settle_ms / 1000.0)
     _record("tap", f"({x}, {y})")
@@ -1356,13 +1366,17 @@ def ios_swipe(from_x: float, from_y: float, to_x: float, to_y: float,
     more distance, not a faster one. /actions returns when the gesture wire is sent,
     not when the iOS animation settles (~200-350ms); pass settle_ms (e.g. 300) to
     wait before a following ios_source / ios_screenshot so you don't capture mid-scroll.
+    On Android, coordinates are device pixels.
     """
-    _gesture([
-        {"type": "pointerMove", "duration": 0, "x": from_x, "y": from_y},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pointerMove", "duration": max(1, duration_ms), "x": to_x, "y": to_y},
-        {"type": "pointerUp", "button": 0},
-    ])
+    if _IS_ANDROID:
+        _android_call(lambda: _android().swipe(from_x, from_y, to_x, to_y, duration_ms))
+    else:
+        _gesture([
+            {"type": "pointerMove", "duration": 0, "x": from_x, "y": from_y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerMove", "duration": max(1, duration_ms), "x": to_x, "y": to_y},
+            {"type": "pointerUp", "button": 0},
+        ])
     if settle_ms > 0:
         time.sleep(settle_ms / 1000.0)
     _record("swipe", f"({from_x},{from_y}) -> ({to_x},{to_y})")
@@ -1382,6 +1396,7 @@ def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
     stable. Returns JSON with the actual from/to points and distance in points.
 
     There is no momentum: distance is set by the swipe length, not its speed.
+    On Android the returned points and distance are device pixels.
     """
     fx, fy, tx, ty, dist = _scroll_once(direction, distance_pct, x_pct, y_pct, duration_ms)
     if settle_ms > 0:
@@ -1435,8 +1450,13 @@ def ios_type(text: str) -> str:
     """Type text into the currently focused field. Tap a text field first.
 
     Special characters: use "\\n" for return, "\\b" (U+0008) for backspace.
+    On Android only printable ASCII can be typed (no newline, tab or Unicode);
+    use ios_press_button("enter") for return.
     """
-    _session_post("/wda/keys", {"value": list(text)})
+    if _IS_ANDROID:
+        _android_call(lambda: _android().input_text(text))
+    else:
+        _session_post("/wda/keys", {"value": list(text)})
     _record("type", repr(text))
     return f"typed {len(text)} char(s)"
 
@@ -1447,7 +1467,13 @@ def ios_press_button(name: str = "home") -> str:
 
     Note: App Switcher, Control Center, and Siri are NOT reachable (XCUITest
     limitation), so there is no reliable button for them.
+    On Android, name is a key: home, back, volumeUp, volumeDown, power, enter or
+    appSwitch.
     """
+    if _IS_ANDROID:
+        _android_call(lambda: _android().keyevent(name))
+        _record("press_button", name)
+        return f"pressed {name}"
     allowed = {"home", "volumeUp", "volumeDown"}
     if name not in allowed:
         raise RuntimeError(f"name must be one of {sorted(allowed)}")
@@ -1557,8 +1583,20 @@ def ios_orientation(set_to: str = "") -> str:
     Call with no argument to read the current orientation. Pass `set_to` =
     PORTRAIT or LANDSCAPE to rotate the device first. Returns the (resulting)
     orientation as JSON. After rotating, screen dimensions swap — call
-    ios_window_size again before computing tap coordinates.
+    ios_window_size again before computing tap coordinates. On Android, `set_to`
+    also accepts AUTO (rotate with the sensor), and the result is JSON with
+    `orientation` and `auto_rotate`.
     """
+    if _IS_ANDROID:
+        if set_to:
+            val = set_to.upper()
+            _android_call(lambda: _android().set_orientation(val))
+            _window_cache.update(size=None, t=0.0)
+            _record("orientation", f"set {val}")
+        rot = _android_call(lambda: _android().rotation())
+        auto = _android_call(lambda: _android().auto_rotate())
+        return json.dumps({"orientation": "LANDSCAPE" if rot in (1, 3) else "PORTRAIT",
+                           "auto_rotate": auto})
     if set_to:
         val = set_to.upper()
         allowed = {"PORTRAIT", "LANDSCAPE"}
@@ -1574,21 +1612,35 @@ def ios_orientation(set_to: str = "") -> str:
 
 
 def ios_launch_app(bundle_id: str) -> str:
-    """Launch (or foreground) an app by bundle id, e.g. com.apple.Preferences."""
+    """Launch (or foreground) an app by bundle id, e.g. com.apple.Preferences.
+    On Android, pass the package name, e.g. com.android.settings."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().launch(bundle_id))
+        _record("launch_app", bundle_id)
+        return f"launched {bundle_id}"
     _session_post("/wda/apps/launch", {"bundleId": bundle_id})
     _record("launch_app", bundle_id)
     return f"launched {bundle_id}"
 
 
 def ios_terminate_app(bundle_id: str) -> str:
-    """Terminate a running app by bundle id."""
+    """Terminate a running app by bundle id (on Android, `am force-stop`)."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().force_stop(bundle_id))
+        _record("terminate_app", bundle_id)
+        return f"terminated {bundle_id}"
     _session_post("/wda/apps/terminate", {"bundleId": bundle_id})
     _record("terminate_app", bundle_id)
     return f"terminated {bundle_id}"
 
 
 def ios_activate_app(bundle_id: str) -> str:
-    """Bring an already-running app to the foreground by bundle id."""
+    """Bring an already-running app to the foreground by bundle id (on Android,
+    this launches the package, which brings an existing task to the front)."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().launch(bundle_id))
+        _record("activate_app", bundle_id)
+        return f"activated {bundle_id}"
     _session_post("/wda/apps/activate", {"bundleId": bundle_id})
     _record("activate_app", bundle_id)
     return f"activated {bundle_id}"
@@ -1596,7 +1648,14 @@ def ios_activate_app(bundle_id: str) -> str:
 
 def ios_app_state(bundle_id: str) -> str:
     """Report an app's running state as JSON: not-installed / not-running /
-    background / foreground (WDA numeric code included)."""
+    background / foreground (WDA numeric code included). On Android the code
+    follows the same scale: 0, 1, 3 and 4 respectively."""
+    if _IS_ANDROID:
+        state = _android_call(lambda: _android().app_state(bundle_id))
+        code = {"not-installed": 0, "not-running": 1, "background": 3,
+                "foreground": 4}[state]
+        _record("app_state", f"{bundle_id}: {state}")
+        return json.dumps({"bundleId": bundle_id, "state": state, "code": code})
     j = _session_post("/wda/apps/state", {"bundleId": bundle_id})
     code = j.get("value")
     names = {0: "not-installed", 1: "not-running", 2: "background-suspended",
@@ -1608,6 +1667,10 @@ def ios_app_state(bundle_id: str) -> str:
 
 def ios_open_url(url: str) -> str:
     """Open a URL or deep link (https://… or myapp://…) on the device."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().open_url(url))
+        _record("open_url", url)
+        return f"opened {url}"
     _session_post("/url", {"url": url})
     _record("open_url", url)
     return f"opened {url}"
@@ -1639,7 +1702,12 @@ def ios_clipboard_set(text: str) -> str:
     fails. On a physical device, iOS grants pasteboard access only while
     WebDriverAgent is foreground; with another app in front this may be
     ignored — call after a WDA-owned screen or expect a no-op.
+    Unsupported on Android for now (raises kind=unsupported).
     """
+    if _IS_ANDROID:
+        raise MCPToolError(
+            "Clipboard on Android arrives with the scrcpy channel in a later phase.",
+            kind=ErrorKind.UNSUPPORTED)
     if _IS_SIM:
         _sim_udid()
         try:
@@ -1663,8 +1731,13 @@ def ios_clipboard_get() -> str:
     On the simulator, the clipboard is read via `simctl pbpaste` (session-free,
     no WDA-foreground caveat), falling back to WDA if simctl is unavailable or
     fails. On a physical device, the same foreground caveat as
-    ios_clipboard_set applies.
+    ios_clipboard_set applies. Unsupported on Android for now (raises
+    kind=unsupported).
     """
+    if _IS_ANDROID:
+        raise MCPToolError(
+            "Clipboard on Android arrives with the scrcpy channel in a later phase.",
+            kind=ErrorKind.UNSUPPORTED)
     if _IS_SIM:
         _sim_udid()
         try:
@@ -1712,7 +1785,12 @@ def ios_install_app(path: str) -> str:
     Simulator: installs a simulator-SDK .app via `xcrun simctl install booted`.
     A device .ipa will NOT run on a simulator — build the app for the simulator
     SDK. Shell-out (not WDA); degrades with a clear error if the tool is absent.
+    Android: installs an .apk via `adb install -r`.
     """
+    if _IS_ANDROID:
+        _android_call(lambda: _android().install(path))
+        _record("install_app", path)
+        return f"installed {os.path.basename(path)}"
     if not os.path.exists(path):
         raise RuntimeError(f"No such file: {path}")
     if _IS_SIM:
