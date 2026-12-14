@@ -151,7 +151,10 @@ STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 cp "$ROOT/CHANGELOG.md" "$STAGE/CHANGELOG.md"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "iMirror" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# hdiutil's own size estimate for -srcfolder can come out too small on APFS and fail
+# with "No space left on device"; give it the staged size plus headroom.
+STAGE_MB="$(du -sm "$STAGE" | cut -f1)"
+hdiutil create -volname "iMirror" -srcfolder "$STAGE" -size "$(( STAGE_MB * 2 + 50 ))m" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
 echo "    $DMG"
 
