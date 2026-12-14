@@ -246,11 +246,11 @@ final class AndroidMirrorSessionTests: XCTestCase {
 
         let prefix = ["-s", serial]
         XCTAssertEqual(runner.calls, [
-            prefix + ["push", serverPath, jar],
             prefix + ["shell", "pkill", "-f", "scrcpy-imirror"],
             prefix + ["shell", "pidof", "scrcpy-imirror"],
             prefix + ["shell", "kill", "4242"],
             prefix + ["shell", "kill", "4300"],
+            prefix + ["push", serverPath, jar],
             prefix + ["forward", "tcp:0", "localabstract:scrcpy_01234567"],
             prefix + ["forward", "--remove", "tcp:54361"],
         ])

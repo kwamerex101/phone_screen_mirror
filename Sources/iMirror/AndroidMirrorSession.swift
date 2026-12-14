@@ -2,7 +2,7 @@ import Foundation
 import Network
 import iMirrorCore
 
-// scrcpy session lifecycle for one Android phone: push the server, kill stale ones, open an adb
+// scrcpy session lifecycle for one Android phone: kill stale servers, push the server, open an adb
 // forward tunnel, start the server as a child process, connect the video then control sockets,
 // and tear everything down exactly once. Spec: section 4 and 12 of
 // docs/superpowers/specs/2026-12-14-android-mirror-phase2-design.md.
@@ -177,10 +177,11 @@ final class AndroidMirrorSession {
     }
 
     private func bringUp() {
+        // Kill before push: a stale server's cleanup deletes the jar and could remove a fresh push.
+        killStaleServer()
+        guard !stopRequested else { return }
         let push = adb(["push", serverPath, Self.remoteJar], timeout: 60)
         guard push.code == 0 else { return end(.protocolError("adb push failed: \(push.err)")) }
-        guard !stopRequested else { return }
-        killStaleServer()
         guard !stopRequested else { return }
 
         let scid = makeScid()
