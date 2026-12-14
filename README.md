@@ -9,7 +9,7 @@
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 [![Release](https://img.shields.io/github/v/release/kwamerex101/phone_screen_mirror?label=download)](https://github.com/kwamerex101/phone_screen_mirror/releases/latest)
 
-**Mirror a USB-connected iPhone to a macOS window and control it from the Mac — while the phone stays physically usable.**
+**Mirror a USB-connected iPhone or Android phone to a macOS window and control it from the Mac, while the phone stays physically usable.**
 
 </div>
 
@@ -85,6 +85,20 @@ adapt automatically. Right: the **Settings (⚙)** popover — scroll-speed, the
 on-device **WebDriverAgent app status**, one-click **MCP server install**, and
 the app version/build. (This screenshot predates the current toolbar, which is
 now Screenshot, WDA, Control, Settings, Home.)
+
+<div align="center">
+
+<img src="docs/images/android-mirror.png" alt="Galaxy A54 mirrored live to the Mac" width="300">
+&nbsp;&nbsp;
+<img src="docs/images/android-settings.png" alt="iMirror Settings with an Android phone connected" width="330">
+
+</div>
+
+Android: a Samsung Galaxy A54 (Android 17) mirrored over USB with scrcpy, here
+showing its Calculator. With an Android phone connected, Settings leads with the
+**Android phone** section: the phone's status, the adb in use, the bundled scrcpy
+server version and the Android MCP install. The iPhone settings follow below.
+See [Android mirroring](#android-mirroring).
 
 ## Install
 
