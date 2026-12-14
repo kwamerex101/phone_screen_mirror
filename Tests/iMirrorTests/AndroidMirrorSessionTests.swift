@@ -10,6 +10,8 @@ private final class FakeRunner: AdbCommandRunning {
     private var _started: [[String]] = []
     var handler: ([String]) -> (code: Int32, out: String, err: String) = { _ in (0, "", "") }
     let child = FakeChild()
+    /// When set, start() blocks until it is signalled (simulates a slow adb call).
+    var startGate: DispatchSemaphore?
 
     var calls: [[String]] { lock.lock(); defer { lock.unlock() }; return _calls }
     var started: [[String]] { lock.lock(); defer { lock.unlock() }; return _started }
@@ -21,6 +23,7 @@ private final class FakeRunner: AdbCommandRunning {
 
     func start(_ args: [String]) throws -> ManagedChild {
         lock.lock(); _started.append(args); lock.unlock()
+        startGate?.wait()
         return child
     }
 }
@@ -221,7 +224,7 @@ final class AndroidMirrorSessionTests: XCTestCase {
 
     private let launchArgs = [
         "shell", "CLASSPATH=/data/local/tmp/scrcpy-server-imirror.jar", "app_process", "/",
-        "com.genymobile.scrcpy.Server", "5.1", "scid=01234567", "log_level=info", "tunnel_forward=true",
+        "--nice-name=scrcpy-imirror", "com.genymobile.scrcpy.Server", "5.1", "scid=01234567", "log_level=info", "tunnel_forward=true",
         "audio=false", "control=true", "video_codec=h264", "max_fps=60", "video_bit_rate=8000000",
         "stay_awake=false", "power_off_on_close=false", "clipboard_autosync=false", "cleanup=true",
         "send_device_meta=true", "send_frame_meta=true", "send_dummy_byte=true", "send_stream_meta=true",
@@ -230,14 +233,7 @@ final class AndroidMirrorSessionTests: XCTestCase {
     func testBringUpCommandOrder() {
         runner.handler = { [serial] args in
             if args.contains("pkill") { return (127, "", "pkill: not found") }
-            if args == ["-s", serial, "shell", "ps", "-A"] {
-                return (0, """
-                    USER           PID  PPID     VSZ    RSS WCHAN            ADDR S NAME
-                    shell         4242   301 1234567  23456 0                   0 S app_process
-                    shell         4242   301 1234567  23456 0                   0 S CLASSPATH=/data/local/tmp/scrcpy-server-imirror.jar app_process
-                    shell         5000   301    1000    100 0                   0 S sh
-                    """, "")
-            }
+            if args == ["-s", serial, "shell", "pidof", "scrcpy-imirror"] { return (0, "4242 4300\n", "") }
             if args.contains("forward"), args.contains("tcp:0") { return (0, "54361\n", "") }
             return (0, "", "")
         }
@@ -251,9 +247,10 @@ final class AndroidMirrorSessionTests: XCTestCase {
         let prefix = ["-s", serial]
         XCTAssertEqual(runner.calls, [
             prefix + ["push", serverPath, jar],
-            prefix + ["shell", "pkill", "-f", "scrcpy-server-imirror.jar"],
-            prefix + ["shell", "ps", "-A"],
+            prefix + ["shell", "pkill", "-f", "scrcpy-imirror"],
+            prefix + ["shell", "pidof", "scrcpy-imirror"],
             prefix + ["shell", "kill", "4242"],
+            prefix + ["shell", "kill", "4300"],
             prefix + ["forward", "tcp:0", "localabstract:scrcpy_01234567"],
             prefix + ["forward", "--remove", "tcp:54361"],
         ])
@@ -267,7 +264,7 @@ final class AndroidMirrorSessionTests: XCTestCase {
         settle()
         session.stop()
         settle()
-        XCTAssertFalse(runner.calls.contains { $0.contains("ps") })
+        XCTAssertFalse(runner.calls.contains { $0.contains("pidof") })
         XCTAssertEqual(runner.calls.count, 4)
     }
 
@@ -552,6 +549,84 @@ final class AndroidMirrorSessionTests: XCTestCase {
         settle()
         XCTAssertEqual(eventSnapshot.count, before)
         XCTAssertEqual(endSnapshot, [.stopped])
+    }
+
+    func testStopAndWaitTearsDownSynchronously() {
+        let network = happyNetwork()
+        let session = makeSession(network)
+        session.start()
+        settle()
+        session.stopAndWait()
+        // No settle(): everything is done when it returns.
+        XCTAssertEqual(runner.child.terminations, 1)
+        XCTAssertTrue(network.allSockets.allSatisfy { $0.closed })
+        XCTAssertEqual(runner.calls.filter { $0.contains("--remove") }.count, 1)
+        XCTAssertEqual(endSnapshot, [.stopped])
+        session.stopAndWait()
+        session.stop()
+        settle()
+        XCTAssertEqual(runner.child.terminations, 1)
+        XCTAssertEqual(runner.calls.filter { $0.contains("--remove") }.count, 1)
+        XCTAssertEqual(endSnapshot, [.stopped])
+    }
+
+    func testStopAndWaitReturnsWhileQueueIsBlockedInAdb() {
+        let gate = DispatchSemaphore(value: 0)
+        runner.startGate = gate
+        let network = happyNetwork()
+        let session = makeSession(network)
+        session.start()
+        // Wait until the queue is inside the blocked start() (forward already created).
+        let deadline = Date().addingTimeInterval(2)
+        while runner.started.isEmpty, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(runner.started.count, 1)
+        let began = Date()
+        session.stopAndWait(timeout: 0.2)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1.5)
+        XCTAssertTrue(runner.calls.contains(["-s", serial, "forward", "--remove", "tcp:54361"]),
+                      "forward removed even though the queue is stuck")
+        gate.signal()
+        settle()
+        XCTAssertEqual(endSnapshot, [.stopped])
+        XCTAssertEqual(runner.calls.filter { $0.contains("--remove") }.count, 1)
+        XCTAssertEqual(network.connectCount, 0, "no sockets after the stop request")
+        XCTAssertEqual(runner.child.terminations, 1, "the child that finished starting late is still killed")
+    }
+
+    func testStopAndWaitFromInsideCallbackDoesNotDeadlock() {
+        let network = FakeNetwork([.replay(videoHead, chunk: 4096, thenEOF: false), .hang])
+        let session = makeSession(network)
+        session.onEvent = { _ in session.stopAndWait() }
+        session.start()
+        settle()
+        XCTAssertEqual(endSnapshot, [.stopped])
+    }
+
+    func testPidsFromPidof() {
+        XCTAssertEqual(AndroidMirrorSession.pids(fromPidof: "4242 4300 4242\n"), [4242, 4300])
+        XCTAssertEqual(AndroidMirrorSession.pids(fromPidof: ""), [])
+        XCTAssertEqual(AndroidMirrorSession.pids(fromPidof: "1 abc 0 77"), [77])
+    }
+
+    func testProcessChildReportsExitThatHappenedBeforeHandlerWasSet() throws {
+        let child = try ProcessChild(adbPath: "/usr/bin/false", args: [])
+        Thread.sleep(forTimeInterval: 0.5)
+        let got = expectation(description: "exit delivered")
+        var status: Int32?
+        child.onExit = { code in status = code; got.fulfill() }
+        wait(for: [got], timeout: 3)
+        XCTAssertEqual(status, 1)
+    }
+
+    func testProcessChildReportsExitAfterHandlerSetOnce() throws {
+        let child = try ProcessChild(adbPath: "/bin/sleep", args: ["30"])
+        let got = expectation(description: "exit delivered")
+        got.assertForOverFulfill = true
+        child.onExit = { _ in got.fulfill() }
+        child.terminate()
+        wait(for: [got], timeout: 3)
+        child.onExit = { _ in XCTFail("delivered twice") }
+        Thread.sleep(forTimeInterval: 0.2)
     }
 
     func testOnlyLoopbackConnect() {

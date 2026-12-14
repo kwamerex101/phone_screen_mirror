@@ -60,6 +60,7 @@ enum SessionEndReason: Equatable {
 /// only enqueue. Blocking adb calls also run on `queue`; each is bounded by a timeout.
 final class AndroidMirrorSession {
     static let remoteJar = "/data/local/tmp/scrcpy-server-imirror.jar"
+    static let niceName = "scrcpy-imirror"
     static let handshakeBudget: TimeInterval = 10
     static let retryInterval: TimeInterval = 0.1
 
@@ -84,10 +85,29 @@ final class AndroidMirrorSession {
     // Everything below is touched only on `queue`.
     private var started = false
     private var ended = false
-    private var port: UInt16?
-    private var child: ManagedChild?
-    private var video: SocketConnection?
-    private var control: SocketConnection?
+    /// Resources are also taken by stopAndWait() from another thread, so they sit behind a lock.
+    private let resLock = NSLock()
+    private var _port: UInt16?
+    private var _child: ManagedChild?
+    private var _video: SocketConnection?
+    private var _control: SocketConnection?
+    private var port: UInt16? {
+        get { resLock.lock(); defer { resLock.unlock() }; return _port }
+        set { resLock.lock(); _port = newValue; resLock.unlock() }
+    }
+    private var child: ManagedChild? {
+        get { resLock.lock(); defer { resLock.unlock() }; return _child }
+        set { resLock.lock(); _child = newValue; resLock.unlock() }
+    }
+    private var video: SocketConnection? {
+        get { resLock.lock(); defer { resLock.unlock() }; return _video }
+        set { resLock.lock(); _video = newValue; resLock.unlock() }
+    }
+    private var control: SocketConnection? {
+        get { resLock.lock(); defer { resLock.unlock() }; return _control }
+        set { resLock.lock(); _control = newValue; resLock.unlock() }
+    }
+    private let queueKey = DispatchSpecificKey<Void>()
     private var parser = ScrcpyStreamParser(expectDummyByte: true)
     private var handshakeDone = false
     /// Bumped for every video connection attempt; late callbacks from older attempts are dropped.
@@ -106,6 +126,7 @@ final class AndroidMirrorSession {
         self.scheduler = scheduler
         self.queue = queue
         self.makeScid = makeScid
+        queue.setSpecific(key: queueKey, value: ())
     }
 
     func start() {
@@ -128,6 +149,25 @@ final class AndroidMirrorSession {
     func stop() {
         stopLock.lock(); stopFlag = true; stopLock.unlock()
         queue.async { [self] in end(.stopped) }
+    }
+
+    /// For app quit: closes the sockets, terminates the child and removes the forward on the calling
+    /// thread right away (forward removal capped at 1 s), then waits up to `timeout` for the session
+    /// queue to finish and deliver `onEnd(.stopped)`. Returns within the bound even if the queue is
+    /// stuck in an adb call. Safe to repeat, after stop(), and from inside a callback.
+    func stopAndWait(timeout: TimeInterval = 2) {
+        stopLock.lock(); stopFlag = true; stopLock.unlock()
+        releaseResources(forwardTimeout: 1)
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            end(.stopped)
+            return
+        }
+        let finished = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            end(.stopped)
+            finished.signal()
+        }
+        _ = finished.wait(timeout: .now() + max(0, timeout))
     }
 
     // MARK: Bring-up
@@ -170,27 +210,25 @@ final class AndroidMirrorSession {
         connectVideo()
     }
 
-    /// `pkill -f` on the unique jar name; Android images without pkill (exit 127) fall back to
-    /// `ps -A` filtered on the jar name and `kill <pid>`. Failures are ignored: "no process" is normal.
+    /// The server is started with `--nice-name=scrcpy-imirror`, so that name is both its process name and
+    /// in its argv (the jar path is only in the CLASSPATH environment, which `pkill -f` cannot see).
+    /// `pkill -f` first; images without pkill (exit 127) fall back to `pidof` and `kill <pid>`.
+    /// Failures are ignored: "no process" is the normal case.
     private func killStaleServer() {
-        let jarName = (Self.remoteJar as NSString).lastPathComponent
-        let pkill = adb(["shell", "pkill", "-f", jarName])
+        let pkill = adb(["shell", "pkill", "-f", Self.niceName])
         guard pkill.code == 127 else { return }
-        let ps = adb(["shell", "ps", "-A"])
-        guard ps.code == 0 else { return }
-        for pid in Self.pids(in: ps.out, matching: jarName) {
+        let pidof = adb(["shell", "pidof", Self.niceName])
+        guard pidof.code == 0 else { return }
+        for pid in Self.pids(fromPidof: pidof.out) {
             _ = adb(["shell", "kill", String(pid)])
         }
     }
 
-    static func pids(in psOutput: String, matching needle: String) -> [Int] {
+    /// `pidof` prints space-separated pids on one line.
+    static func pids(fromPidof output: String) -> [Int] {
         var seen = Set<Int>()
-        var result: [Int] = []
-        for line in psOutput.split(whereSeparator: \.isNewline) where line.contains(needle) {
-            let fields = line.split(whereSeparator: \.isWhitespace)
-            if fields.count > 1, let pid = Int(fields[1]), pid > 1, seen.insert(pid).inserted { result.append(pid) }
-        }
-        return result
+        return output.split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
+            .filter { $0 > 1 && seen.insert($0).inserted }
     }
 
     /// adb prints the chosen port on the last line; earlier lines may be daemon start-up chatter.
@@ -200,7 +238,7 @@ final class AndroidMirrorSession {
     }
 
     static func serverArguments(scid: UInt32) -> [String] {
-        ["shell", "CLASSPATH=" + remoteJar, "app_process", "/", "com.genymobile.scrcpy.Server",
+        ["shell", "CLASSPATH=" + remoteJar, "app_process", "/", "--nice-name=" + niceName, "com.genymobile.scrcpy.Server",
          ScrcpyProtocol.serverVersion, "scid=" + String(format: "%08x", scid),
          "log_level=info", "tunnel_forward=true", "audio=false", "control=true", "video_codec=h264",
          "max_fps=60", "video_bit_rate=8000000", "stay_awake=false", "power_off_on_close=false",
@@ -228,7 +266,7 @@ final class AndroidMirrorSession {
     }
 
     private func videoRead(_ data: Data?, socket: SocketConnection, attempt mine: Int) {
-        guard !ended, mine == attempt else { return }
+        guard !ended, !stopRequested, mine == attempt else { return }
         guard let data, !data.isEmpty else {
             guard handshakeDone else { return retryVideo(closing: socket) }
             return end(.eof)
@@ -288,20 +326,27 @@ final class AndroidMirrorSession {
 
     // MARK: Teardown
 
-    private func end(_ reason: SessionEndReason) {
-        guard !ended else { return }
-        ended = true
+    /// Takes ownership of the live resources (so each is released once, whichever thread gets here
+    /// first), closes the sockets, terminates the child and removes the forward.
+    private func releaseResources(forwardTimeout: TimeInterval) {
+        resLock.lock()
+        let (child, video, control, port) = (_child, _video, _control, _port)
+        _child = nil; _video = nil; _control = nil; _port = nil
+        resLock.unlock()
         child?.onExit = nil
         video?.close()
         control?.close()
         child?.terminate()
         if let port {
-            let removed = adb(["forward", "--remove", "tcp:\(port)"], timeout: 5)
+            let removed = adb(["forward", "--remove", "tcp:\(port)"], timeout: forwardTimeout)
             if removed.code != 0 { NSLog("iMirror: adb forward --remove tcp:\(port) failed: \(removed.err)") }
         }
-        video = nil
-        control = nil
-        child = nil
+    }
+
+    private func end(_ reason: SessionEndReason) {
+        guard !ended else { return }
+        ended = true
+        releaseResources(forwardTimeout: 5)
         onEnd?(reason)
     }
 }
@@ -370,15 +415,25 @@ struct ProcessAdbRunner: AdbCommandRunning {
 }
 
 /// A long-running child: stdin /dev/null, output to the app log, SIGTERM on terminate.
+/// An exit that happens before `onExit` is set is remembered and delivered when it is set.
 final class ProcessChild: ManagedChild {
     private let process = Process()
     private let lock = NSLock()
     private var handler: ((Int32) -> Void)?
-    private var fired = false
+    private var exitStatus: Int32?
+    private var delivered = false
 
     var onExit: ((Int32) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return handler }
-        set { lock.lock(); handler = newValue; lock.unlock() }
+        set {
+            lock.lock()
+            handler = newValue
+            let fire = newValue != nil && exitStatus != nil && !delivered
+            if fire { delivered = true }
+            let status = exitStatus
+            lock.unlock()
+            if fire, let status { newValue?(status) }
+        }
     }
 
     init(adbPath: String, args: [String]) throws {
@@ -398,8 +453,9 @@ final class ProcessChild: ManagedChild {
         process.terminationHandler = { [weak self] finished in
             guard let self else { return }
             self.lock.lock()
-            let callback = self.fired ? nil : self.handler
-            self.fired = true
+            self.exitStatus = finished.terminationStatus
+            let callback = self.delivered ? nil : self.handler
+            if callback != nil { self.delivered = true }
             self.lock.unlock()
             callback?(finished.terminationStatus)
         }
