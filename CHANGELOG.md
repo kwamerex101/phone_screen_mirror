@@ -11,7 +11,7 @@
 
 - Add an `imirror-android` profile (`IMIRROR_TARGET=android`) that drives one
   USB-connected Android phone over adb. It was developed against a Samsung
-  Galaxy A54 on Android 17. It has not yet been run against other devices.
+  Galaxy A54 on Android 17. No live-device verification has been recorded yet.
 - Add 30 platform-neutral `device_*` tools on every profile. The `ios_*` names
   stay on the `imirror` and `imirror-sim` profiles as deprecated aliases, to be
   removed in 1.5.0.

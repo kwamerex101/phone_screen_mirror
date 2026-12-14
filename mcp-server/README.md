@@ -159,8 +159,7 @@ Android specifics:
   supported on Android yet.
 - **`device_alert`** handles runtime permission dialogs.
 - **`timeout_s`** on `device_wait_for` and similar tools is checked between screen
-  dumps, which take a second or more each, so a wait can run past its timeout by
-  that much.
+  dumps, so a wait can run past `timeout_s` by up to one dump.
 
 ## Test reports (opt-in)
 

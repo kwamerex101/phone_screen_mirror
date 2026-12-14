@@ -41,7 +41,8 @@ Features:
 - **Toolbar** — Screenshot, an input status dot, Control, Settings, and Home.
 - **Control** — tap, drag, two-finger trackpad scroll (with flick detection),
   type, Home, driven from the preview.
-- **Agent control + test reports** — a full set of `ios_*` MCP tools, opt-in run
+- **Agent control + test reports** — a full set of `device_*` MCP tools (`ios_*` kept as
+  deprecated aliases on the iOS profiles), opt-in run
   recording, cover/TOC/infographics HTML reports (see
   [MCP server](#mcp-server-drive-the-phone-from-claude)).
 - **Direct USB** opens live video by default. On an Apple silicon Mac with
