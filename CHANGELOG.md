@@ -11,7 +11,12 @@
   app pushes it to the phone over adb and reaches it through a loopback-only
   forward. Install adb with `brew install --cask android-platform-tools`.
 - Not yet supported on Android: audio, wireless debugging, and live-streamed
-  drags (a drag is sent when you release the mouse).
+  drags (a drag is sent when you release the mouse). Typing characters that
+  scrcpy's text injection cannot produce (some accented letters, emoji) may be
+  dropped silently; plain text types fine.
+- New background work: the app checks for devices every 2 seconds, lists iPhones
+  through go-ios at launch, and, on a Mac with adb installed, polls adb, which
+  starts adb's background server if it is not already running.
 
 ### MCP server and install
 

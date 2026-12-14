@@ -360,7 +360,12 @@ is chosen automatically. When an iPhone and an Android phone are both connected,
 toolbar switch picks which one to mirror.
 
 **Not yet.** Audio, wireless debugging, and live-streamed drags (a drag is sent when
-you release the mouse).
+you release the mouse). Typing characters that scrcpy's text injection cannot
+produce (some accented letters, emoji) may be dropped silently; plain text types fine.
+
+**Background work.** iMirror checks for devices every 2 seconds and lists iPhones
+through go-ios at launch. On a Mac with adb installed, the adb poll also starts adb's
+background server if it is not already running.
 
 The app pushes the pinned scrcpy server to the phone, reaches it through an
 `adb forward` bound to 127.0.0.1, and removes the forward when the session ends.
