@@ -405,6 +405,32 @@ final class AndroidMirrorControllerTests: XCTestCase {
         XCTAssertEqual(session.stops, 0)
     }
 
+    func testSecondDecoderFailureLaterInSessionGetsItsOwnReset() {
+        let (session, decoder) = goLive()
+        decoder.fail()
+        settle()
+        decoder.emitFrame(pixelBuffer())
+        settle()
+        decoder.fail()
+        settle()
+        XCTAssertEqual(session.sent.filter { $0 == .resetVideo }.count, 2)
+        XCTAssertEqual(session.stops, 0)
+    }
+
+    func testEndLogTextScrubsTheSerial() {
+        let text = AndroidMirrorController.endLogText(
+            .protocolError("adb forward failed: error: device 'R5CT00000000' not found"), serial: "R5CT00000000")
+        XCTAssertEqual(text, "protocol error: adb forward failed: error: device '<serial>' not found")
+        XCTAssertEqual(AndroidMirrorController.endLogText(.childExited(1), serial: "R5CT"), "server exited with code 1")
+        XCTAssertEqual(AndroidMirrorController.endLogText(.handshakeTimeout, serial: "R5CT"), "handshake timeout")
+        XCTAssertEqual(AndroidMirrorController.endLogText(.eof, serial: "R5CT"), "stream ended")
+        XCTAssertEqual(AndroidMirrorController.endLogText(.stopped, serial: "R5CT"), "stopped")
+    }
+
+    func testEndLogTextWithEmptySerialLeavesTextAlone() {
+        XCTAssertEqual(AndroidMirrorController.endLogText(.protocolError("x"), serial: ""), "protocol error: x")
+    }
+
     func testConfigureErrorCountsAsDecoderFailure() {
         pollAndActivate()
         let session = sessions[0]

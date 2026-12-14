@@ -508,6 +508,7 @@ final class AndroidMirrorController {
         guard gen == sessionGen, session != nil else { return }
         pendingPackets = max(0, pendingPackets - 1)
         framesDecoded += 1
+        resetSent = false   // a decoded frame proves the reset worked; a later failure gets its own
         frames.receive(buffer, at: ProcessInfo.processInfo.systemUptime)
         if !isLive {
             isLive = true
@@ -541,7 +542,21 @@ final class AndroidMirrorController {
 
     private func sessionEnded(gen: Int, reason: SessionEndReason) {
         guard gen == sessionGen, session != nil else { return }
+        NSLog("iMirror: Android session ended: %@", Self.endLogText(reason, serial: activeSerial ?? ""))
         endCurrentSession()
+    }
+
+    /// Log text for a session end. The device serial is replaced by `<serial>` so logs stay anonymous.
+    static func endLogText(_ reason: SessionEndReason, serial: String) -> String {
+        let text: String
+        switch reason {
+        case .stopped: text = "stopped"
+        case .eof: text = "stream ended"
+        case .protocolError(let message): text = "protocol error: \(message)"
+        case .childExited(let code): text = "server exited with code \(code)"
+        case .handshakeTimeout: text = "handshake timeout"
+        }
+        return serial.isEmpty ? text : text.replacingOccurrences(of: serial, with: "<serial>")
     }
 
     /// Tears the current session down and decides between retrying and giving up.
