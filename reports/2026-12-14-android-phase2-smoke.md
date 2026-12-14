@@ -19,6 +19,7 @@ Server: scrcpy-server v5.1 (pinned, checksum verified), launched as `scrcpy-imir
 | Unplug and replug | Pass | User |
 | Settings leads with Android while mirroring | Pass | Controller screenshot after the round 3 fix |
 | Phase 1 MCP while mirroring | Pass | `device_status` (platform android, screen awake) and `device_screenshot` returned while the mirror ran |
+| Switch from iPhone to Android with both connected | Pass | User, using the toolbar switch |
 | Quit leaves the phone clean | Pass | After Cmd+Q equivalent: no scrcpy process, no adb forward, pushed jar deleted by `cleanup=true` |
 
 ## Changes made during the check
@@ -30,4 +31,4 @@ Server: scrcpy-server v5.1 (pinned, checksum verified), launched as `scrcpy-imir
 
 - Glass-to-glass latency (felt responsive to the user; no instrument).
 - Time to first frame after a plug-in with the app already open (only app-launch timing above).
-- Switching with an iPhone connected at the same time: no iPhone was attached; covered by unit tests only.
+- Switching back from Android to the iPhone was not reported; covered by unit tests.
