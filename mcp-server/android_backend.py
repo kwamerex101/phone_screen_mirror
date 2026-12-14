@@ -40,9 +40,13 @@ _ADB_MISSING_HINT = (
     "or set IMIRROR_ADB to the full path of the adb binary."
 )
 
-_PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+")
+_PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+")
 _SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]*")
-_UNREACHABLE_MARKERS = ("not found", "offline", "no devices", "unauthorized")
+# Device-level adb failures only. Shell-command errors such as
+# "sh: foo: inaccessible or not found" must not match.
+_DEVICE_ERROR_RE = re.compile(
+    r"error: device .* not found|device offline|no devices/emulators found|unauthorized",
+    re.IGNORECASE)
 
 
 class AndroidError(RuntimeError):
@@ -61,7 +65,10 @@ Runner = Callable[[list[str], float], bytes]
 def subprocess_runner(argv: list[str], timeout: float) -> bytes:
     """Run argv (no shell) and return stdout; map failures to AndroidError."""
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+        # stdin=DEVNULL: adb shell/exec-out forward stdin to the device, and ours
+        # is the MCP JSON-RPC stream.
+        proc = subprocess.run(argv, capture_output=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise AndroidError(f"adb timed out after {timeout}s: {' '.join(argv[1:3])}",
                            kind="timeout") from None
@@ -69,9 +76,7 @@ def subprocess_runner(argv: list[str], timeout: float) -> bytes:
         raise AndroidError(_ADB_MISSING_HINT, kind="unreachable") from None
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", "replace").strip()
-        kind = ("unreachable"
-                if any(m in stderr.lower() for m in _UNREACHABLE_MARKERS)
-                else "validation")
+        kind = "unreachable" if _DEVICE_ERROR_RE.search(stderr) else "validation"
         raise AndroidError(f"adb failed (exit {proc.returncode}): {stderr}", kind=kind)
     return proc.stdout
 
@@ -152,6 +157,15 @@ def validate_package(pkg: str) -> str:
 
 
 def _validate_serial(serial: str) -> str:
+    if "._adb-tls-" in serial or serial.endswith("._tcp"):
+        raise AndroidError(
+            f"Serial {serial!r} is a wireless debugging (mDNS) device; wireless "
+            "debugging is not supported in this phase. Connect by USB.",
+            kind="validation")
+    if serial.startswith("["):
+        raise AndroidError(
+            f"Serial {serial!r} uses an IPv6 address; IPv6 serials are not supported.",
+            kind="validation")
     if not _SERIAL_RE.fullmatch(serial):
         raise AndroidError(f"Invalid device serial {serial!r}.", kind="validation")
     # A network serial looks like host:port; the host must be loopback.
@@ -170,7 +184,7 @@ class Adb:
     def __init__(self, adb_path: str, runner: Runner, serial: str | None = None):
         self.adb_path = adb_path
         self.runner = runner
-        self.serial = serial
+        self.serial = _validate_serial(serial) if serial is not None else None
 
     def host(self, *args: str, timeout: float) -> bytes:
         """Run a host-side adb command (no -s)."""

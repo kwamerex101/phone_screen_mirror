@@ -228,3 +228,77 @@ def test_runner_other_failure_is_validation_and_success_returns_stdout(monkeypat
     monkeypatch.setattr(subprocess, "run", lambda *a, **k:
                         subprocess.CompletedProcess(a[0], 0, b"ok", b""))
     assert ab.subprocess_runner(["adb", "x"], 1) == b"ok"
+
+
+# ---- review fixes ----
+
+MDNS = "adb-R5CT00000000-AbCdEf._adb-tls-connect._tcp"
+
+
+def test_select_serial_rejects_mdns_explicit():
+    adb, _ = make_adb({})
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.select_serial(MDNS)
+    assert ei.value.kind == "validation"
+    assert "wireless debugging is not supported" in str(ei.value)
+
+
+def test_select_serial_rejects_mdns_autodetect():
+    adb, _ = make_adb(devices_reply(MDNS + "\tdevice"))
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.select_serial(None)
+    assert ei.value.kind == "validation"
+    assert adb.serial is None
+
+
+def test_select_serial_ipv6_and_localhost():
+    adb, _ = make_adb({})
+    with pytest.raises(ab.AndroidError) as ei:
+        adb.select_serial("[::1]:5555")
+    assert ei.value.kind == "validation" and "IPv6" in str(ei.value)
+    assert adb.select_serial("localhost:5555") == "localhost:5555"
+
+
+def test_adb_init_validates_serial():
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.Adb("/adb", FakeRunner(), serial="10.0.0.5:5555")
+    assert ei.value.kind == "validation"
+
+
+def test_runner_passes_devnull_stdin(monkeypatch):
+    seen = {}
+
+    def fake(*a, **k):
+        seen.update(k)
+        return subprocess.CompletedProcess(a[0], 0, b"", b"")
+    monkeypatch.setattr(subprocess, "run", fake)
+    ab.subprocess_runner(["adb", "x"], 1)
+    assert seen["stdin"] is subprocess.DEVNULL
+
+
+def test_runner_shell_command_not_found_is_validation(monkeypatch):
+    for msg in (b"sh: foo: inaccessible or not found\n", b"cmd: Can't find service: x not found\n"):
+        monkeypatch.setattr(subprocess, "run", lambda *a, m=msg, **k:
+                            subprocess.CompletedProcess(a[0], 127, b"", m))
+        with pytest.raises(ab.AndroidError) as ei:
+            ab.subprocess_runner(["adb", "-s", "S", "shell", "foo"], 1)
+        assert ei.value.kind == "validation"
+        assert msg.decode().strip() in str(ei.value)
+
+
+@pytest.mark.parametrize("stderr", [
+    b"adb: no devices/emulators found\n",
+    b"error: device offline\n",
+    b"error: device unauthorized.\n",
+    b"error: device 'X' not found\n",
+])
+def test_runner_device_level_errors_are_unreachable(monkeypatch, stderr):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 1, b"", stderr))
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.subprocess_runner(["adb", "x"], 1)
+    assert ei.value.kind == "unreachable"
+
+
+def test_validate_package_allows_digit_leading_segment():
+    assert ab.validate_package("com.foo.2fa") == "com.foo.2fa"
