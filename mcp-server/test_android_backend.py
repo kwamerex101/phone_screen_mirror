@@ -1,12 +1,31 @@
 """Unit tests for android_backend. No phone, adb or network needed."""
 from __future__ import annotations
 
+import importlib
+import pathlib
 import shlex
 import subprocess
+import sys
 
 import pytest
 
 import android_backend as ab
+
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "android"
+
+
+def fixture_text(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+@pytest.fixture()
+def imod(monkeypatch):
+    """Fresh imirror_mcp on a loopback target, as in test_imirror_mcp.py."""
+    monkeypatch.setenv("IMIRROR_WDA", "http://127.0.0.1:8100")
+    monkeypatch.delenv("IMIRROR_TARGET", raising=False)
+    sys.modules.pop("imirror_mcp", None)
+    return importlib.import_module("imirror_mcp")
 
 
 class FakeRunner:
@@ -302,3 +321,144 @@ def test_runner_device_level_errors_are_unreachable(monkeypatch, stderr):
 
 def test_validate_package_allows_digit_leading_segment():
     assert ab.validate_package("com.foo.2fa") == "com.foo.2fa"
+
+
+# ---- Task 3: parsers ---------------------------------------------------------
+
+def _walk(node):
+    yield node
+    for c in node["children"]:
+        yield from _walk(c)
+
+
+def test_parse_devices_fixture():
+    assert ab.parse_devices(fixture_text("devices.txt")) == [("R5CT00000000", "device")]
+
+
+def test_parse_wm_size_physical():
+    assert ab.parse_wm_size(fixture_text("wm_size.txt")) == (1080, 2340)
+
+
+def test_parse_wm_size_override_wins():
+    assert ab.parse_wm_size(fixture_text("wm_size_override.txt")) == (720, 1560)
+
+
+def test_parse_wm_size_rejects_garbage():
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.parse_wm_size("not a size")
+    assert ei.value.kind == "validation"
+
+
+def test_parse_rotation_fixture():
+    assert ab.parse_rotation(fixture_text("dumpsys_display.txt")) == 0
+    assert ab.parse_rotation(fixture_text("dumpsys_display_landscape.txt")) == 1
+
+
+def test_parse_rotation_missing_field_defaults_to_zero():
+    assert ab.parse_rotation("nothing useful") == 0
+    assert ab.parse_rotation("") == 0
+
+
+def test_screen_size_swaps_for_rotation():
+    assert ab.oriented_size((1080, 2400), 1) == (2400, 1080)
+    assert ab.oriented_size((1080, 2400), 3) == (2400, 1080)
+    assert ab.oriented_size((1080, 2400), 0) == (1080, 2400)
+    assert ab.oriented_size((1080, 2400), 2) == (1080, 2400)
+
+
+def test_parse_focused_package_fixture():
+    assert ab.parse_focused_package(fixture_text("dumpsys_window_focus.txt")) == "com.android.settings"
+    assert ab.parse_focused_package(
+        fixture_text("dumpsys_window_focus_landscape.txt")) == "com.android.settings"
+
+
+def test_parse_focused_package_garbage_and_null_focus():
+    assert ab.parse_focused_package("garbage") is None
+    assert ab.parse_focused_package("") is None
+    assert ab.parse_focused_package("  mCurrentFocus=null\n") is None
+
+
+def test_parse_focused_package_falls_back_to_focused_app():
+    text = "  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t3}\n"
+    assert ab.parse_focused_package(text) == "com.example.app"
+
+
+def test_parse_getprop_fixture():
+    props = ab.parse_getprop(fixture_text("getprop.txt"))
+    assert props["ro.build.version.release"] == "17"
+    assert props["ro.build.version.sdk"] == "37"
+    assert props["ro.product.model"] == "SM-A546E"
+
+
+def test_parse_uiautomator_list_fixture():
+    root = ab.parse_uiautomator_xml(fixture_text("ui_list.xml"))
+    assert root["type"] == "Hierarchy"
+    nodes = list(_walk(root))
+    assert any("." not in n["type"] and n["type"] != "Hierarchy" for n in nodes)
+    title = next(n for n in nodes if n["identifier"] == "android:id/title"
+                 and n["value"] == "Quick settings developer tiles")
+    assert title["name"] == "title"
+    assert title["label"] == "Quick settings developer tiles"
+    assert title["type"] == "TextView"
+    assert title["package"] == "com.android.settings"
+    assert title["rect"] == (79.0, 38.0, 537.0, 53.0)
+    assert title["visible"] is True and title["enabled"] is True
+
+
+def test_parse_uiautomator_landscape_fixture_root_rect():
+    root = ab.parse_uiautomator_xml(fixture_text("ui_landscape.xml"))
+    first = root["children"][0]
+    x, y, w, h = first["rect"]
+    assert w > h
+
+
+def test_parse_uiautomator_permission_dialog_fixture():
+    root = ab.parse_uiautomator_xml(fixture_text("ui_permission_dialog.xml"))
+    allow = next(n for n in _walk(root) if n["label"] == "Allow")
+    assert allow["type"] == "Button"
+    assert allow["name"] == "permission_allow_button"
+    assert allow["hittable"] is True
+    assert allow["package"] == "com.google.android.permissioncontroller"
+    assert allow["rect"] == (67.0, 1864.0, 946.0, 119.0)
+    assert any(n["label"] == "Don't allow" for n in _walk(root))
+
+
+def test_parse_uiautomator_label_prefers_content_desc():
+    xml = ('<hierarchy rotation="0">'
+           '<node text="A" content-desc="B" resource-id="" class="android.widget.Button" '
+           'bounds="[0,0][10,20]" clickable="true" enabled="true"/>'
+           '<node text="A" content-desc="" resource-id="x" class="Weird" bounds="[0,0][1,1]"/>'
+           '<node text="" content-desc="" resource-id="" bounds="bad"/>'
+           '</hierarchy>')
+    root = ab.parse_uiautomator_xml(xml)
+    both, only_text, empty = root["children"]
+    assert both["label"] == "B" and both["value"] == "A"
+    assert only_text["label"] == "A"
+    assert only_text["identifier"] == "x" and only_text["name"] == "x"
+    assert only_text["type"] == "Weird"
+    assert only_text["visible"] is True
+    assert empty["label"] is None and empty["value"] is None
+    assert empty["identifier"] is None and empty["name"] is None
+    assert empty["type"] == "Other"
+    assert empty["rect"] is None
+    assert empty["package"] is None
+
+
+def test_parse_uiautomator_tolerates_leading_noise():
+    xml = "UI hierarchy dumped to: /dev/tty\n" + fixture_text("ui_permission_dialog.xml")
+    assert ab.parse_uiautomator_xml(xml)["type"] == "Hierarchy"
+
+
+def test_parse_uiautomator_renders_with_existing_renderer(imod, monkeypatch):
+    monkeypatch.setattr(imod, "_win_size", lambda: (1080.0, 2340.0))
+    root = ab.parse_uiautomator_xml(fixture_text("ui_list.xml"))
+    text = imod._render_source_text(root)
+    assert text
+    assert "Quick settings developer tiles" in text
+
+
+@pytest.mark.parametrize("bad", ["", "not xml at all", "<hierarchy><node></hierarchy>"])
+def test_parse_uiautomator_rejects_malformed(bad):
+    with pytest.raises(ab.AndroidError) as ei:
+        ab.parse_uiautomator_xml(bad)
+    assert ei.value.kind == "validation"

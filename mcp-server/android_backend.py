@@ -21,7 +21,8 @@ import re
 import shlex
 import shutil
 import subprocess
-from typing import Callable, Mapping
+import xml.etree.ElementTree as ET
+from typing import Any, Callable, Mapping
 
 TIMEOUT_PROBE = 5
 TIMEOUT_INTERACT = 15
@@ -231,3 +232,125 @@ class Adb:
         raise AndroidError(
             "No Android device found. Connect it by USB and enable USB debugging.",
             kind="not_found")
+
+
+# ---- parsers for adb output ----------------------------------------------------
+
+_WM_SIZE_RE = re.compile(r"(Physical|Override) size:\s*(\d+)x(\d+)")
+_ORIENTATION_RE = re.compile(r"mCurrentOrientation=(\d+)")
+_FOCUS_PKG_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/")
+_GETPROP_RE = re.compile(r"^\[(.+?)\]: \[(.*)\]$")
+_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+
+def parse_wm_size(text: str) -> tuple[int, int]:
+    """Parse `wm size` into (width, height). An override wins over the physical size."""
+    found: dict[str, tuple[int, int]] = {}
+    for kind, w, h in _WM_SIZE_RE.findall(text):
+        found[kind] = (int(w), int(h))
+    size = found.get("Override") or found.get("Physical")
+    if size is None:
+        raise AndroidError(f"Could not read the screen size from `wm size` output: {text[:200]!r}",
+                           kind="validation")
+    return size
+
+
+def parse_rotation(text: str) -> int:
+    """Rotation (0 to 3) from `dumpsys display`'s first mCurrentOrientation field.
+
+    The DisplayDeviceInfo `rotation` field is the physical panel and never changes,
+    so it is not used. A missing or out-of-range value reads as 0.
+    """
+    m = _ORIENTATION_RE.search(text)
+    if not m:
+        return 0
+    value = int(m.group(1))
+    return value if 0 <= value <= 3 else 0
+
+
+def oriented_size(size: tuple[int, int], rotation: int) -> tuple[int, int]:
+    """Swap a portrait-natural (width, height) for the 90 and 270 degree rotations."""
+    w, h = size
+    return (h, w) if rotation % 2 == 1 else (w, h)
+
+
+def parse_focused_package(text: str) -> str | None:
+    """Package of the focused window from `dumpsys window` (mCurrentFocus, then mFocusedApp)."""
+    for field in ("mCurrentFocus", "mFocusedApp"):
+        for line in text.splitlines():
+            if field + "=" not in line:
+                continue
+            m = _FOCUS_PKG_RE.search(line.split(field + "=", 1)[1])
+            if m:
+                return m.group(1)
+    return None
+
+
+def parse_getprop(text: str) -> dict[str, str]:
+    """Parse `getprop` lines of the form `[key]: [value]` into a dict."""
+    props: dict[str, str] = {}
+    for line in text.splitlines():
+        m = _GETPROP_RE.match(line.strip())
+        if m:
+            props[m.group(1)] = m.group(2)
+    return props
+
+
+def _ui_bool(value: str | None, default: bool | None) -> bool | None:
+    if value is None:
+        return default
+    low = value.strip().lower()
+    if low in ("true", "1"):
+        return True
+    if low in ("false", "0"):
+        return False
+    return default
+
+
+def _ui_rect(bounds: str | None) -> tuple[float, float, float, float] | None:
+    m = _BOUNDS_RE.fullmatch((bounds or "").strip())
+    if not m:
+        return None
+    x1, y1, x2, y2 = (float(g) for g in m.groups())
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _norm_ui_node(el: ET.Element) -> dict[str, Any]:
+    a = el.attrib
+    if el.tag == "hierarchy":
+        node_type = "Hierarchy"
+    else:
+        node_type = (a.get("class") or "").rsplit(".", 1)[-1] or "Other"
+    text = a.get("text") or None
+    resource_id = a.get("resource-id") or None
+    name = resource_id.split(":id/", 1)[-1] if resource_id else None
+    return {
+        "type": node_type,
+        "label": a.get("content-desc") or text,
+        "name": name,
+        "value": text,
+        "identifier": resource_id,
+        "enabled": _ui_bool(a.get("enabled"), None),
+        "visible": _ui_bool(a.get("visible-to-user"), True),
+        "hittable": _ui_bool(a.get("clickable"), None),
+        "rect": _ui_rect(a.get("bounds")),
+        "package": a.get("package") or None,
+        "children": [_norm_ui_node(c) for c in el],
+    }
+
+
+def parse_uiautomator_xml(xml: str) -> dict[str, Any]:
+    """Normalize a `uiautomator dump` into the tree shape imirror_mcp renders.
+
+    Same keys as `imirror_mcp._norm_source_xml`, plus `package` (used for
+    system-dialog detection). Text before the XML (uiautomator prints a status
+    line on some builds) is skipped.
+    """
+    start = xml.find("<?xml")
+    if start < 0:
+        start = xml.find("<hierarchy")
+    try:
+        root = ET.fromstring(xml[start:] if start >= 0 else xml)
+    except ET.ParseError as e:
+        raise AndroidError(f"Could not parse the uiautomator dump: {e}", kind="validation") from None
+    return _norm_ui_node(root)
