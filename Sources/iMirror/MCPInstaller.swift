@@ -61,10 +61,22 @@ enum MCPInstaller {
         var installed: Bool { !clients.isEmpty }
     }
 
+    /// The profile as it is registered with clients. For Android that adds the
+    /// adb path found on this Mac, so install and the staleness check agree.
+    static func effectiveProfile(_ profile: MCPProfile) -> MCPProfile {
+        guard profile == .android,
+              let adb = MCPProfile.adbPath(
+                isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+                home: NSHomeDirectory())
+        else { return profile }
+        return profile.withEnv(["IMIRROR_ADB": adb])
+    }
+
     static func isInstalled(profile: MCPProfile = .device) -> Bool { status(profile: profile).installed }
 
     /// Where things stand right now for one profile — installed/version/staleness.
-    static func status(profile: MCPProfile = .device) -> Status {
+    static func status(profile requested: MCPProfile = .device) -> Status {
+        let profile = effectiveProfile(requested)
         var clients: [String] = []
         var stale = false
         // Show newer clients first while retaining Desktop before Claude Code.
@@ -105,7 +117,8 @@ enum MCPInstaller {
         }
     }
 
-    private static func doInstall(profile: MCPProfile, update: Bool, progress: @escaping (String) -> Void) -> Result {
+    private static func doInstall(profile requested: MCPProfile, update: Bool, progress: @escaping (String) -> Void) -> Result {
+        let profile = effectiveProfile(requested)
         guard let script = MCPPaths.scriptURL() else {
             return Result(ok: false, message: "Couldn't find imirror_mcp.py (repo or bundle).")
         }

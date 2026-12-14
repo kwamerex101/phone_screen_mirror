@@ -17,6 +17,8 @@ from mcp.client.stdio import stdio_client
 
 async def check(app: Path) -> None:
     server = app.resolve() / "Contents/Resources/mcp-server/imirror_mcp.py"
+    backend = server.parent / "android_backend.py"
+    assert backend.is_file(), f"missing bundled Android backend: {backend}"
     def snapshot() -> dict[str, str]:
         return {str(path.relative_to(server.parent)): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in server.parent.rglob("*") if path.is_file()}
@@ -31,7 +33,7 @@ async def check(app: Path) -> None:
                 initialized = await session.initialize()
                 tools = await session.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"ios_status", "ios_source", "ios_screenshot", "ios_run_sequence"} <= names
+                assert {"device_status", "ios_status", "ios_source", "ios_screenshot", "ios_run_sequence"} <= names
                 assert initialized.instructions and "inspect the screen" in initialized.instructions
                 print(f"Bundled MCP initialized: {len(names)} tools, agent instructions present.")
     assert snapshot() == before, "MCP startup modified signed bundle resources"

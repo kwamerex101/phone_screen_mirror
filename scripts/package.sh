@@ -69,7 +69,7 @@ fi
 
 # Bundle the MCP server so the in-app one-click MCP install works from a DMG.
 mkdir -p "$APP/Contents/Resources/mcp-server"
-cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$APP/Contents/Resources/mcp-server/"
+cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$ROOT/mcp-server/android_backend.py" "$APP/Contents/Resources/mcp-server/"
 mkdir -p "$APP/Contents/Resources/scripts"
 cp "$ROOT/scripts/setup-coredevice.sh" "$APP/Contents/Resources/scripts/"
 
@@ -87,6 +87,24 @@ fi
 mkdir -p "$APP/Contents/Resources/licenses"
 cp "$ROOT/tools/WebDriverAgent/LICENSE" "$APP/Contents/Resources/licenses/WebDriverAgent-LICENSE.txt" 2>/dev/null || true
 cp "$ROOT/tools/go-ios/LICENSE"        "$APP/Contents/Resources/licenses/go-ios-LICENSE.txt" 2>/dev/null || true
+
+# scrcpy server (Apache-2.0) for the Android mirror. The controller looks for exactly
+# Resources/tools/scrcpy-server.jar, and the license must ship with it. Both are
+# fetched and checksum-verified by scripts/fetch-scrcpy-server.sh.
+SCRCPY_VERSION="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/scripts/fetch-scrcpy-server.sh")"
+SCRCPY_SERVER="$ROOT/tools/scrcpy-server/scrcpy-server-v${SCRCPY_VERSION}"
+SCRCPY_LICENSE="$ROOT/tools/scrcpy-server/LICENSE"
+if [[ -z "$SCRCPY_VERSION" || ! -f "$SCRCPY_SERVER" || ! -f "$SCRCPY_LICENSE" ]]; then
+    echo "scrcpy server or LICENSE missing in tools/scrcpy-server/." >&2
+    echo "Run scripts/fetch-scrcpy-server.sh first." >&2
+    exit 1
+fi
+mkdir -p "$APP/Contents/Resources/tools"
+cp "$SCRCPY_SERVER"  "$APP/Contents/Resources/tools/scrcpy-server.jar"
+cp "$SCRCPY_LICENSE" "$APP/Contents/Resources/licenses/scrcpy-LICENSE.txt"
+for f in tools/scrcpy-server.jar licenses/scrcpy-LICENSE.txt; do
+    [[ -s "$APP/Contents/Resources/$f" ]] || { echo "bundle check failed: Contents/Resources/$f missing or empty" >&2; exit 1; }
+done
 
 # Bundle the WDA source + sim bring-up script so the "iOS Simulator" Enable flow
 # works from a packaged app (SimulatorController stages these into Application

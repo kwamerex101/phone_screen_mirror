@@ -1,0 +1,4 @@
+[ro.build.version.release]: [17]
+[ro.build.version.sdk]: [37]
+[ro.product.manufacturer]: [samsung]
+[ro.product.model]: [SM-A546E]

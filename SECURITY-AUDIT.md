@@ -55,6 +55,36 @@ and has no fix. **Accepted because** nothing in the built root module imports
 compiled into the binary. The `restapi/` submodule has many stale-dep findings
 but is not built or shipped.
 
+### scrcpy server (Genymobile/scrcpy v5.1, Apache-2.0)
+- Pushed to the phone and run by the Android mirror (`app_process`, shell user).
+  Never built from source here: the release asset `scrcpy-server-v5.1` is
+  downloaded by `scripts/fetch-scrcpy-server.sh` into `tools/scrcpy-server/`.
+- **Pinned SHA-256** `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`
+  (734514 bytes). Source of the checksum: the release's published
+  `https://github.com/Genymobile/scrcpy/releases/download/v5.1/SHA256SUMS.txt`,
+  which agrees with the asset digest GitHub shows for the release. The release
+  `SHA256SUMS.txt.asc` PGP signature was not verified (no scrcpy signing key is
+  trusted on this machine). The script exits non-zero on a mismatch.
+- `LICENSE` is fetched from the `v5.1` tag
+  (`https://raw.githubusercontent.com/Genymobile/scrcpy/v5.1/LICENSE`); scrcpy
+  publishes no checksum for it, so the pinned SHA-256
+  `01c12035bf35af37241298dc7ad538eb2a07e5c940437bc6876feeaa9d1951d0` was computed
+  from the file at the tag.
+- The server only listens on a per-session abstract socket on the phone; the Mac
+  reaches it through `adb forward` bound to 127.0.0.1 (listener verified with
+  `lsof` during the spike, see `Tests/iMirrorCoreTests/Fixtures/scrcpy/README.md`).
+- What runs on the phone: only that one jar, via `app_process` as the adb shell
+  user, with no root. It is pushed to `/data/local/tmp/scrcpy-server-imirror.jar`
+  and scrcpy's own `cleanup=true` helper deletes it when the server exits (observed
+  on the Galaxy A54 in the spike). That is best effort on the phone: after a hard
+  kill the jar may be left behind, and the next launch overwrites it. iMirror
+  installs no APK and changes no phone settings.
+- Cleanup: iMirror removes the `adb forward` when the session stops or the app quits,
+  the server child is terminated, and a stale server from a previous session is
+  killed before the next launch.
+- The protocol requires an exact client/server version match, so a bump means
+  changing the script, `ScrcpyProtocol.serverVersion`, and the captured fixtures.
+
 ## Runtime security
 
 - WDA's HTTP server (:8100) has **no authentication**. Only ever reached over

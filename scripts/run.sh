@@ -22,6 +22,18 @@ fi
 
 CONFIG="${1:-debug}"   # debug | release
 
+# Dev runs mirror Android with the pinned scrcpy server from the tree (the app checks
+# IMIRROR_SCRCPY_SERVER first). `open` does not pass the shell environment, hence --env.
+SCRCPY_VERSION="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/scripts/fetch-scrcpy-server.sh")"
+SCRCPY_SERVER="${IMIRROR_SCRCPY_SERVER:-$ROOT/tools/scrcpy-server/scrcpy-server-v${SCRCPY_VERSION}}"
+OPEN_ENV=()
+if [[ -f "$SCRCPY_SERVER" ]]; then
+    export IMIRROR_SCRCPY_SERVER="$SCRCPY_SERVER"
+    OPEN_ENV=(--env "IMIRROR_SCRCPY_SERVER=$SCRCPY_SERVER")
+else
+    echo "    NOTE: no scrcpy server at $SCRCPY_SERVER (run scripts/fetch-scrcpy-server.sh to mirror Android)"
+fi
+
 echo "==> swift build ($CONFIG)"
 swift build -c "$CONFIG"
 
@@ -45,7 +57,7 @@ fi
 
 # Bundle the MCP server so the in-app one-click MCP install works from the .app.
 mkdir -p "$APP/Contents/Resources/mcp-server"
-cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$APP/Contents/Resources/mcp-server/"
+cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$ROOT/mcp-server/android_backend.py" "$APP/Contents/Resources/mcp-server/"
 mkdir -p "$APP/Contents/Resources/scripts"
 cp "$ROOT/scripts/setup-coredevice.sh" "$APP/Contents/Resources/scripts/"
 
@@ -56,5 +68,5 @@ echo "==> ad-hoc signing (local dev)"
 codesign --force --sign - --timestamp=none "$APP"
 
 echo "==> launching"
-if [[ "${IMIRROR_NO_LAUNCH:-0}" != 1 ]]; then open "$APP"; fi
+if [[ "${IMIRROR_NO_LAUNCH:-0}" != 1 ]]; then open ${OPEN_ENV[@]+"${OPEN_ENV[@]}"} "$APP"; fi
 echo "    (logs: Console.app, filter 'iMirror'; or: log stream --predicate 'eventMessage CONTAINS \"iMirror\"')"

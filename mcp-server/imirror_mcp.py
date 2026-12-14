@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""iMirror MCP — drive a real iPhone from an MCP client (Claude).
+"""iMirror MCP: drive a real iPhone (or a USB Android phone) from an MCP client (Claude).
 
 A thin MCP server over WebDriverAgent (XCUITest). It assumes WDA is reachable on
 loopback at http://127.0.0.1:8100 — which the iMirror macOS app brings up itself
@@ -15,10 +15,15 @@ on a device you own, with consent.
 
 Run:  pip install "mcp[cli]"  &&  python imirror_mcp.py
 Override target:  IMIRROR_WDA=http://127.0.0.1:8100
+
+Android: set IMIRROR_TARGET=android to drive one USB-connected Android phone over
+adb instead (see android_backend.py). adb is found via IMIRROR_ADB, PATH, or the
+usual install locations; IMIRROR_ANDROID_SERIAL picks a phone when several are
+attached. Wireless debugging and remote adb servers are refused.
 """
 from __future__ import annotations
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 import atexit
 import base64
@@ -52,6 +57,7 @@ _previous_bytecode_setting = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
     import wda_bringup
+    import android_backend
 finally:
     sys.dont_write_bytecode = _previous_bytecode_setting
 
@@ -141,9 +147,39 @@ if not _is_loopback_url(WDA):
 # simulator-only sim_* helpers, and the wording of "unreachable"/wedged hints
 # (a simulator has no health dot). See scripts/sim-wda-up.sh.
 TARGET = os.environ.get("IMIRROR_TARGET", "device").strip().lower()
-if TARGET not in ("device", "simulator"):
-    raise SystemExit(f"IMIRROR_TARGET must be 'device' or 'simulator', got {TARGET!r}.")
+if TARGET not in ("device", "simulator", "android"):
+    raise SystemExit(
+        f"IMIRROR_TARGET must be 'device', 'simulator' or 'android', got {TARGET!r}.")
 _IS_SIM = TARGET == "simulator"
+_IS_ANDROID = TARGET == "android"
+
+# The Android backend (adb) is built lazily on the first Android call so that
+# importing this module never runs adb. Tests assign `_adb` directly.
+_adb: "android_backend.Adb | None" = None
+_adb_lock = threading.Lock()
+
+
+def _android() -> "android_backend.Adb":
+    """The cached Adb, built on first use: adb located, env checked, device pinned."""
+    global _adb
+    with _adb_lock:
+        if _adb is None:
+            def build() -> "android_backend.Adb":
+                android_backend.check_adb_env_local(os.environ)
+                adb = android_backend.Adb(android_backend.find_adb(os.environ),
+                                          android_backend.subprocess_runner)
+                adb.select_serial(os.environ.get("IMIRROR_ANDROID_SERIAL") or None)
+                return adb
+            _adb = _android_call(build)
+        return _adb
+
+
+def _android_call(fn):
+    """Run `fn`, converting an AndroidError into an MCPToolError of the same kind."""
+    try:
+        return fn()
+    except android_backend.AndroidError as e:
+        raise MCPToolError(str(e), kind=e.kind) from e
 
 
 def _unreachable_hint() -> str:
@@ -178,14 +214,16 @@ _TIMEOUT_INTERACT = 15
 _TIMEOUT_TREE = 60
 
 mcp = FastMCP("imirror", instructions=(
-    "Start with ios_status to check the configured target. Use ios_source's compact "
-    "text tree and label/name selectors to navigate; use ios_screenshot when the "
+    "Start with device_status to check the configured target. Use device_source's compact "
+    "text tree and label/name selectors to navigate; use device_screenshot when the "
     "hierarchy misses an element or visual appearance matters. Group known actions "
-    "with ios_run_sequence. If the hierarchy does not match the screenshot, inspect "
-    "ios_alert before navigating: a system alert can cover the application. "
-    "Wait for expected UI with ios_wait_for or "
-    "ios_assert_visible instead of fixed sleeps. After a transport failure during an action, its outcome "
-    "may be unknown: inspect the screen before deciding whether to repeat it."
+    "with device_run_sequence. If the hierarchy does not match the screenshot, inspect "
+    "device_alert before navigating: a system alert can cover the application. "
+    "Wait for expected UI with device_wait_for or "
+    "device_assert_visible instead of fixed sleeps. After a transport failure during an action, its outcome "
+    "may be unknown: inspect the screen before deciding whether to repeat it. "
+    "On Android, coordinates are device pixels; on iOS they are points. "
+    "device_status reports coordinate_unit."
 ))
 
 _session: dict[str, str | None] = {"id": None}
@@ -194,7 +232,7 @@ _session: dict[str, str | None] = {"id": None}
 # appended to _run["steps"], and ios_finish_run renders them into a report.
 _run: dict[str, Any] = {
     "active": False, "dir": None, "label": None, "started": None,
-    "device": None, "ios": None, "steps": [],
+    "device": None, "os": None, "steps": [],
     "recorder": None, "recording": None,
 }
 
@@ -264,9 +302,9 @@ def _recorded(fn):
     No-op when no run is active: it still re-raises, but records nothing —
     behavior is identical to calling the undecorated function.
 
-    Apply this UNDER `@mcp.tool()` (i.e. `@mcp.tool()` on top, `@_recorded`
-    directly above `def`) so FastMCP registers/introspects the real function.
-    `functools.wraps` preserves `__name__`/`__doc__`/signature for that.
+    Keep `@_recorded` directly above `def` so `_register_tools` registers the
+    wrapped function. `functools.wraps` preserves `__name__`/`__doc__`/signature
+    for FastMCP's introspection.
     """
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -341,8 +379,18 @@ def _unknown_request_outcome(method: str, path: str, error: Exception) -> MCPToo
         "it; this request was not replayed.", kind=ErrorKind.OUTCOME_UNKNOWN)
 
 
+def _no_wda_on_android(what: str) -> None:
+    """Guard for the WDA transport helpers: the Android target talks to adb only,
+    so any path that still reaches WDA is a bug we surface as 'unsupported'."""
+    if _IS_ANDROID:
+        raise MCPToolError(
+            f"{what} is not available on Android (it needs WebDriverAgent, which "
+            "only the iOS targets use).", kind=ErrorKind.UNSUPPORTED)
+
+
 def _req(method: str, path: str, body: dict | None = None,
          timeout: float = _TIMEOUT_INTERACT) -> tuple[int, dict[str, Any]]:
+    _no_wda_on_android(f"WDA request {method} {path}")
     data = json.dumps(body).encode() if body is not None else None
     # WDA uses POST for element searches even though those routes only read UI.
     # Keep this allowlist exact: element clicks and other mutations must not replay.
@@ -441,6 +489,7 @@ def _screenshot_quality() -> int:
 
 
 def _ensure_session() -> str:
+    _no_wda_on_android("A WDA session")
     if _session["id"]:
         return _session["id"]  # type: ignore[return-value]
     # WDA owns one active session. Creating an independent agent session makes
@@ -558,9 +607,13 @@ def _win_size() -> tuple[float, float]:
     cached = _window_cache["size"]
     if cached and now - _window_cache["t"] < 30:
         return cached
-    j = _session_get("/window/size")
-    v = j.get("value", j)
-    size = (float(v["width"]), float(v["height"]))
+    if _IS_ANDROID:
+        w, h = _android_call(_android().screen_size)
+        size = (float(w), float(h))
+    else:
+        j = _session_get("/window/size")
+        v = j.get("value", j)
+        size = (float(v["width"]), float(v["height"]))
     _window_cache.update(size=size, t=now)
     return size
 
@@ -591,6 +644,9 @@ def _scroll_geom(direction: str, distance_pct: float,
 def _scroll_once(direction: str, distance_pct: float, x_pct: float,
                  y_pct: float, duration_ms: int) -> tuple[float, float, float, float, float]:
     fx, fy, tx, ty, dist = _scroll_geom(direction, distance_pct, x_pct, y_pct)
+    if _IS_ANDROID:
+        _android_call(lambda: _android().swipe(fx, fy, tx, ty, max(1, duration_ms)))
+        return fx, fy, tx, ty, dist
     _gesture([
         {"type": "pointerMove", "duration": 0, "x": fx, "y": fy},
         {"type": "pointerDown", "button": 0},
@@ -640,6 +696,31 @@ def _find_element(text: str, visible_only: bool = False, _retry: bool = True) ->
            (j.get("value") or {}).get("element-6066-11e4-a52e-4f735466cecf")
 
 
+def _find_node(tree: dict[str, Any], text: str, visible_only: bool) -> dict[str, Any] | None:
+    """First node in reading order (depth-first pre-order) whose label, name,
+    value or identifier equals `text` exactly. With `visible_only` the node must
+    also be visible. Android counterpart of the WDA predicate in `_find_element`."""
+    if (any(node_text == text for node_text in (
+            tree.get("label"), tree.get("name"), tree.get("value"), tree.get("identifier")))
+            and (not visible_only or tree.get("visible"))):
+        return tree
+    for child in tree.get("children") or []:
+        found = _find_node(child, text, visible_only)
+        if found:
+            return found
+    return None
+
+
+def _tap_node(node: dict[str, Any]) -> None:
+    """Tap the centre of a tree node's rect through adb (Android only)."""
+    rect = node.get("rect")
+    if not rect:
+        raise MCPToolError("The matching element has no usable bounds to tap.",
+                           kind=ErrorKind.VALIDATION)
+    x, y, w, h = rect
+    _android_call(lambda: _android().tap(x + w / 2.0, y + h / 2.0))
+
+
 def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str | None, MCPToolError | None]:
     """Call `_find_element`, catching a timeout-class failure so poll loops can
     treat a slow-but-not-wedged lookup as a transient miss instead of
@@ -659,6 +740,9 @@ def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str
     meaning WDA was wedged the whole time).
     """
     try:
+        if _IS_ANDROID:
+            # No element ids on Android: the "element" is the matching tree node.
+            return _find_node(_fetch_source_tree(), text, visible_only), None
         return _find_element(text, visible_only=visible_only), None
     except MCPToolError as e:
         if e.error_kind in (ErrorKind.WEDGED, ErrorKind.TIMEOUT):
@@ -803,8 +887,26 @@ def _fetch_source_xml_tree() -> dict[str, Any]:
     return _norm_source_xml(ET.fromstring(src))
 
 
+def _collapse_android_containers(node: dict[str, Any]) -> None:
+    """Almost every uiautomator node reports enabled="true", which the shared
+    renderer reads as interactive and would list every layout container. Drop
+    `enabled` on nodes that are neither clickable nor carry label/value/identifier
+    so they collapse the way plain containers do on iOS."""
+    has_info = any(node.get(f) for f in ("label", "name", "value", "identifier"))
+    if not node.get("hittable") and not has_info:
+        node["enabled"] = None
+    for child in node.get("children") or []:
+        _collapse_android_containers(child)
+
+
 def _fetch_source_tree() -> dict[str, Any]:
-    """Probe-and-fallback source acquisition (never assume WDA supports JSON)."""
+    """Probe-and-fallback source acquisition (never assume WDA supports JSON).
+    On Android: a uiautomator dump, with plain containers marked non-interactive."""
+    if _IS_ANDROID:
+        root = _android_call(lambda: android_backend.parse_uiautomator_xml(
+            _android().dump_tree_xml()))
+        _collapse_android_containers(root)
+        return root
     return _fetch_source_json_tree() or _fetch_source_xml_tree()
 
 
@@ -891,15 +993,40 @@ def _render_source_text(root: dict[str, Any]) -> str:
 
 # ---- Read-only tools -----------------------------------------------------------
 
-@mcp.tool()
 def ios_status() -> str:
     """Check whether WebDriverAgent is up and ready to accept commands.
 
     Returns a short JSON summary (ready flag, iOS version, device name, and this
     MCP server's version). Call this first if other tools fail — a not-ready/
     unreachable result means the iMirror app isn't running or its health dot isn't
-    green yet.
+    green yet. On Android it reports the adb-connected device instead, with
+    coordinate_unit "pixels", the list of supported capabilities and a `screen` field
+    ("awake", "asleep" or "locked"; taps and swipes on a sleeping phone still report
+    success, so check it before a run).
     """
+    if _IS_ANDROID:
+        adb = _android()
+        info = _android_call(adb.device_info)
+        try:
+            screen = adb.screen_state()
+        except android_backend.AndroidError:
+            screen = "unknown"
+        return json.dumps({
+            "ready": True,
+            "platform": "android",
+            "android": info.get("android"),
+            "sdk": info.get("sdk"),
+            "device": info.get("model"),
+            "manufacturer": info.get("manufacturer"),
+            "serial": adb.serial,
+            "screen": screen,
+            "adb_path": adb.adb_path,
+            "coordinate_unit": "pixels",
+            "capabilities": [n for n in TOOL_NAMES
+                             if n not in ("clipboard_get", "clipboard_set")],
+            "server_version": __version__,
+            "target": TARGET,
+        })
     _, j = _req("GET", "/status")
     v = j.get("value", {})
     return json.dumps({
@@ -907,12 +1034,78 @@ def ios_status() -> str:
         "message": v.get("message"),
         "ios": v.get("os", {}).get("version"),
         "device": v.get("device"),
+        "platform": "ios",
+        "coordinate_unit": "points",
         "server_version": __version__,
         "target": TARGET,
         "wda_endpoint": WDA,
         "selected_udid": ((_selected_sim_udid or os.environ.get("IMIRROR_SIM_UDID"))
                           if _IS_SIM else os.environ.get("IMIRROR_UDID")),
     })
+
+
+# Android system dialogs (runtime permission prompts and the like) live in these
+# packages. Buttons are matched by label first; the permission controller's own
+# resource ids are accepted as defaults too.
+ALERT_PACKAGES = ("com.android.permissioncontroller",
+                  "com.google.android.permissioncontroller", "android")
+ALERT_ACCEPT = ("Allow", "While using the app", "Only this time", "OK")
+ALERT_DISMISS = ("Don't allow", "Deny", "Cancel")
+_ALERT_ACCEPT_IDS = ("com.android.permissioncontroller:id/permission_allow_button",)
+_ALERT_DISMISS_IDS = ("com.android.permissioncontroller:id/permission_deny_button",)
+
+
+def _android_alert_buttons(root: dict[str, Any]) -> list[dict[str, Any]]:
+    """Clickable, labelled nodes that belong to a system dialog package."""
+    out: list[dict[str, Any]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.get("package") in ALERT_PACKAGES and node.get("hittable") and node.get("label"):
+            out.append(node)
+        stack.extend(reversed(node.get("children") or []))
+    return out
+
+
+def _android_alert_present(root: dict[str, Any]) -> bool:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.get("package") in ALERT_PACKAGES:
+            return True
+        stack.extend(node.get("children") or [])
+    return False
+
+
+def _android_alert(action: str, button_label: str) -> str:
+    root = _android_call(lambda: android_backend.parse_uiautomator_xml(
+        _android().dump_tree_xml()))
+    buttons = _android_alert_buttons(root)
+    if action == "get":
+        labels: list[str] = []
+        for b in buttons:
+            if b["label"] not in labels:
+                labels.append(b["label"])
+        return json.dumps({"present": _android_alert_present(root) and bool(buttons),
+                           "buttons": labels})
+    target = None
+    if button_label:
+        target = next((b for b in buttons if b["label"] == button_label), None)
+    else:
+        defaults, ids = ((ALERT_ACCEPT, _ALERT_ACCEPT_IDS) if action == "accept"
+                         else (ALERT_DISMISS, _ALERT_DISMISS_IDS))
+        for label in defaults:
+            target = next((b for b in buttons if b["label"] == label), None)
+            if target:
+                break
+        if target is None:
+            target = next((b for b in buttons if b.get("identifier") in ids), None)
+    if target is None:
+        wanted = f"button {button_label!r}" if button_label else f"a default {action} button"
+        raise MCPToolError(f"No system alert with {wanted} is on screen.",
+                           kind=ErrorKind.NOT_FOUND)
+    _tap_node(target)
+    return json.dumps({"present": True, "action": action, "button_label": target["label"]})
 
 
 def _alert_request(method: str, route: str, body: dict | None = None) -> tuple[bool, Any]:
@@ -932,7 +1125,6 @@ def _alert_request(method: str, route: str, body: dict | None = None) -> tuple[b
     return True, value
 
 
-@mcp.tool()
 def ios_alert(action: str = "get", button_label: str = "") -> str:
     """Inspect a blocking system alert, or explicitly accept/dismiss it.
 
@@ -947,6 +1139,8 @@ def ios_alert(action: str = "get", button_label: str = "") -> str:
     if not isinstance(button_label, str) or (action == "get" and button_label):
         raise MCPToolError("button_label must be text and is only valid for accept/dismiss.",
                            kind=ErrorKind.VALIDATION)
+    if _IS_ANDROID:
+        return _android_alert(action, button_label)
     if action == "get":
         present, text = _alert_request("GET", "/alert/text")
         if not present:
@@ -966,14 +1160,17 @@ def ios_alert(action: str = "get", button_label: str = "") -> str:
     return json.dumps({"present": True, "action": action, "button_label": button_label})
 
 
-@mcp.tool()
 def ios_window_size() -> str:
     """Get the device's logical screen size in points for the CURRENT orientation.
 
     Coordinates for ios_tap / ios_swipe are in these points (origin top-left).
     The width/height swap when the device is in landscape, so call this before
-    computing coordinates if the orientation may have changed.
+    computing coordinates if the orientation may have changed. On Android the
+    size is in device pixels.
     """
+    if _IS_ANDROID:
+        w, h = _win_size()
+        return json.dumps({"width": w, "height": h})
     j = _session_get("/window/size")
     return json.dumps(j.get("value", j))
 
@@ -1042,7 +1239,6 @@ def _screenshot_bytes_simctl() -> bytes:
             pass
 
 
-@mcp.tool()
 def ios_screenshot() -> Image:
     """Capture the iPhone's current screen. Returns a PNG by default. On a
     physical device, IMIRROR_SCREENSHOT_QUALITY=1/2 makes WDA return smaller,
@@ -1054,9 +1250,12 @@ def ios_screenshot() -> Image:
 
     Returns a full-resolution device screenshot. Needs no macOS Screen Recording
     permission (the frame comes from WebDriverAgent, not a Mac screen capture).
-    Use it to see the device state before/after an action.
+    Use it to see the device state before/after an action. On Android the PNG
+    comes from `adb exec-out screencap -p`.
     """
-    if _IS_SIM:
+    if _IS_ANDROID:
+        data = _android_call(lambda: _android().screenshot_png())
+    elif _IS_SIM:
         _sim_udid()
         try:
             data = _screenshot_bytes_simctl()
@@ -1089,7 +1288,6 @@ def ios_screenshot() -> Image:
     return Image(data=data, format=fmt)
 
 
-@mcp.tool()
 def ios_source(format: str = "text") -> str:
     """Get the accessibility hierarchy of the current screen.
 
@@ -1117,7 +1315,21 @@ def ios_source(format: str = "text") -> str:
 
     Either mode is useful for finding element labels/identifiers to drive
     ios_find_and_tap, or for asserting that expected UI is present.
+
+    On Android the tree comes from a uiautomator dump (a few seconds per read):
+    `text` is the same compact tree, `xml` the raw uiautomator XML, and `json`
+    the full normalized tree (every node, with `package`).
     """
+    if _IS_ANDROID:
+        if format not in ("text", "xml", "json"):
+            raise MCPToolError(f"format must be 'text', 'xml' or 'json', got {format!r}",
+                               kind=ErrorKind.VALIDATION)
+        if format == "text":
+            return _render_source_text(_fetch_source_tree())
+        xml = _android_call(_android().dump_tree_xml)
+        if format == "json":
+            return json.dumps(_android_call(lambda: android_backend.parse_uiautomator_xml(xml)))
+        return xml if len(xml) <= 20000 else xml[:20000] + "\n… (truncated)"
     if format == "xml":
         # /source is a sessionless WDA route. On a complex screen WDA can take
         # far longer than a tap to serialise the whole tree (seen >15s, ~160 KB
@@ -1172,7 +1384,6 @@ def _idle_fingerprint(root: dict[str, Any]) -> tuple:
     return tuple(fp)
 
 
-@mcp.tool()
 def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
     """Block until the screen's accessibility structure stops changing.
 
@@ -1203,7 +1414,7 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
     Read-only: does not take the gesture lock, so it's safe to call alongside
     other read tools. Each poll is a full compact-tree read (the same heavy
     /source call ios_source makes), so a long timeout_s here means real
-    device round-trips — call it deliberately, not in a tight loop.
+    device round-trips — call it deliberately, not in a tight loop. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     start = time.monotonic()
     deadline = start + max(0.0, timeout_s)
@@ -1239,7 +1450,13 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
             candidate_fp, candidate_ts = None, None
         if ts >= deadline:
             break
-        time.sleep(_IDLE_POLL_S)
+        if _IS_ANDROID:
+            # A dump already takes seconds; only wait out what min_stable_ms still needs.
+            owed = (candidate_ts + min_stable_ms / 1000.0 - time.monotonic()
+                    if candidate_ts is not None else 0.0)
+            time.sleep(max(0.0, min(_IDLE_POLL_S, owed)))
+        else:
+            time.sleep(_IDLE_POLL_S)
     stable_ms = (last_ts - candidate_ts) * 1000.0 if candidate_ts is not None else 0.0
     if reads < 2:
         verdict = "too-few-reads"
@@ -1266,7 +1483,6 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
 
 # ---- Control tools -------------------------------------------------------------
 
-@mcp.tool()
 @_recorded
 def ios_tap(x: float, y: float, settle_ms: int = 0) -> str:
     """Tap the screen at a point, in logical points (see ios_window_size).
@@ -1277,20 +1493,23 @@ def ios_tap(x: float, y: float, settle_ms: int = 0) -> str:
     ios_screenshot / ios_source needs a stable frame (e.g. a tap that triggers a
     quick transition animation). It is a blind sleep, not a real settle check —
     to wait until the screen actually stops changing, use ios_await_idle instead.
+    On Android, x and y are device pixels.
     """
-    _gesture([
-        {"type": "pointerMove", "duration": 0, "x": x, "y": y},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pause", "duration": 40},
-        {"type": "pointerUp", "button": 0},
-    ])
+    if _IS_ANDROID:
+        _android_call(lambda: _android().tap(x, y))
+    else:
+        _gesture([
+            {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 40},
+            {"type": "pointerUp", "button": 0},
+        ])
     if settle_ms > 0:
         time.sleep(settle_ms / 1000.0)
     _record("tap", f"({x}, {y})")
     return f"tapped ({x}, {y})"
 
 
-@mcp.tool()
 @_recorded
 def ios_swipe(from_x: float, from_y: float, to_x: float, to_y: float,
               duration_ms: int = 250, settle_ms: int = 0) -> str:
@@ -1302,20 +1521,23 @@ def ios_swipe(from_x: float, from_y: float, to_x: float, to_y: float,
     more distance, not a faster one. /actions returns when the gesture wire is sent,
     not when the iOS animation settles (~200-350ms); pass settle_ms (e.g. 300) to
     wait before a following ios_source / ios_screenshot so you don't capture mid-scroll.
+    On Android, coordinates are device pixels.
     """
-    _gesture([
-        {"type": "pointerMove", "duration": 0, "x": from_x, "y": from_y},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pointerMove", "duration": max(1, duration_ms), "x": to_x, "y": to_y},
-        {"type": "pointerUp", "button": 0},
-    ])
+    if _IS_ANDROID:
+        _android_call(lambda: _android().swipe(from_x, from_y, to_x, to_y, duration_ms))
+    else:
+        _gesture([
+            {"type": "pointerMove", "duration": 0, "x": from_x, "y": from_y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerMove", "duration": max(1, duration_ms), "x": to_x, "y": to_y},
+            {"type": "pointerUp", "button": 0},
+        ])
     if settle_ms > 0:
         time.sleep(settle_ms / 1000.0)
     _record("swipe", f"({from_x},{from_y}) -> ({to_x},{to_y})")
     return f"swiped ({from_x},{from_y}) -> ({to_x},{to_y})"
 
 
-@mcp.tool()
 @_recorded
 def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
                y_pct: float = 50, duration_ms: int = 300, settle_ms: int = 300) -> str:
@@ -1329,6 +1551,7 @@ def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
     stable. Returns JSON with the actual from/to points and distance in points.
 
     There is no momentum: distance is set by the swipe length, not its speed.
+    On Android the returned points and distance are device pixels.
     """
     fx, fy, tx, ty, dist = _scroll_once(direction, distance_pct, x_pct, y_pct, duration_ms)
     if settle_ms > 0:
@@ -1339,7 +1562,6 @@ def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
                        "distance_pts": round(dist, 1)})
 
 
-@mcp.tool()
 @_recorded
 def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
                   distance_pct: float = 35, settle_ms: int = 350) -> str:
@@ -1350,6 +1572,7 @@ def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
     present. Returns JSON {"found": true, "swipes": n} as soon as it appears, or
     raises if it never does. Use to bring a known row/button into view before
     tapping it. Each step waits `settle_ms` so the check sees a settled screen.
+    On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     cap = min(max_swipes, 20)
     if max_swipes > 20:
@@ -1378,26 +1601,35 @@ def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
                         kind=ErrorKind.NOT_FOUND)
 
 
-@mcp.tool()
 @_recorded
 def ios_type(text: str) -> str:
     """Type text into the currently focused field. Tap a text field first.
 
     Special characters: use "\\n" for return, "\\b" (U+0008) for backspace.
+    On Android only printable ASCII can be typed (no newline, tab or Unicode);
+    use ios_press_button("enter") for return.
     """
-    _session_post("/wda/keys", {"value": list(text)})
+    if _IS_ANDROID:
+        _android_call(lambda: _android().input_text(text))
+    else:
+        _session_post("/wda/keys", {"value": list(text)})
     _record("type", repr(text))
     return f"typed {len(text)} char(s)"
 
 
-@mcp.tool()
 @_recorded
 def ios_press_button(name: str = "home") -> str:
     """Press a hardware button. name ∈ {home, volumeUp, volumeDown}.
 
     Note: App Switcher, Control Center, and Siri are NOT reachable (XCUITest
     limitation), so there is no reliable button for them.
+    On Android, name is a key: home, back, volumeUp, volumeDown, power, enter or
+    appSwitch.
     """
+    if _IS_ANDROID:
+        _android_call(lambda: _android().keyevent(name))
+        _record("press_button", name)
+        return f"pressed {name}"
     allowed = {"home", "volumeUp", "volumeDown"}
     if name not in allowed:
         raise RuntimeError(f"name must be one of {sorted(allowed)}")
@@ -1418,7 +1650,6 @@ def ios_press_button(name: str = "home") -> str:
     return f"pressed {name}"
 
 
-@mcp.tool()
 @_recorded
 def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) -> str:
     """Find an on-screen element by its visible label/name and tap it.
@@ -1427,7 +1658,7 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
     titled "Settings"). `retries` re-attempts the find (with `retry_delay_s`
     between) to absorb a slow-appearing element; default 0 keeps single-shot
     behavior. Fails with a clear message if no matching element is found — fall
-    back to ios_source to inspect, or ios_tap with coordinates.
+    back to ios_source to inspect, or ios_tap with coordinates. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     attempt = 0
     any_clean = False
@@ -1438,6 +1669,10 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
             last_timeout_err = err
         else:
             any_clean = True
+            if eid and _IS_ANDROID:
+                _tap_node(eid)
+                _record("find_and_tap", text)
+                return f"tapped element '{text}'"
             if eid:
                 # The click leg goes through _session_post so a stale-session 404 retries
                 # and a WDA error raises — returning "tapped" on a failed click would mislead.
@@ -1452,7 +1687,6 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
         time.sleep(retry_delay_s)
 
 
-@mcp.tool()
 @_recorded
 def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
     """Wait until an element with the given visible label/name/value appears.
@@ -1463,7 +1697,7 @@ def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
     so later taps don't race the UI. Raises if the element never appears in
     time — the error message appends a compact-tree snapshot of what was
     actually on screen (first ~10 lines) so a loose selector is debuggable
-    without a follow-up ios_source call.
+    without a follow-up ios_source call. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -1503,15 +1737,26 @@ def _wait_for_timeout_snapshot() -> str:
         return f"(could not read current screen: {e})"
 
 
-@mcp.tool()
 def ios_orientation(set_to: str = "") -> str:
     """Get the device orientation, or set it.
 
     Call with no argument to read the current orientation. Pass `set_to` =
     PORTRAIT or LANDSCAPE to rotate the device first. Returns the (resulting)
     orientation as JSON. After rotating, screen dimensions swap — call
-    ios_window_size again before computing tap coordinates.
+    ios_window_size again before computing tap coordinates. On Android, `set_to`
+    also accepts AUTO (rotate with the sensor), and the result is JSON with
+    `orientation` and `auto_rotate`.
     """
+    if _IS_ANDROID:
+        if set_to:
+            val = set_to.upper()
+            _android_call(lambda: _android().set_orientation(val))
+            _window_cache.update(size=None, t=0.0)
+            _record("orientation", f"set {val}")
+        rot = _android_call(lambda: _android().rotation())
+        auto = _android_call(lambda: _android().auto_rotate())
+        return json.dumps({"orientation": "LANDSCAPE" if rot in (1, 3) else "PORTRAIT",
+                           "auto_rotate": auto})
     if set_to:
         val = set_to.upper()
         allowed = {"PORTRAIT", "LANDSCAPE"}
@@ -1526,34 +1771,53 @@ def ios_orientation(set_to: str = "") -> str:
     return json.dumps({"orientation": j.get("value")})
 
 
-@mcp.tool()
 def ios_launch_app(bundle_id: str) -> str:
-    """Launch (or foreground) an app by bundle id, e.g. com.apple.Preferences."""
+    """Launch (or foreground) an app by bundle id, e.g. com.apple.Preferences.
+    On Android, pass the package name, e.g. com.android.settings."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().launch(bundle_id))
+        _record("launch_app", bundle_id)
+        return f"launched {bundle_id}"
     _session_post("/wda/apps/launch", {"bundleId": bundle_id})
     _record("launch_app", bundle_id)
     return f"launched {bundle_id}"
 
 
-@mcp.tool()
 def ios_terminate_app(bundle_id: str) -> str:
-    """Terminate a running app by bundle id."""
+    """Terminate a running app by bundle id (on Android, `am force-stop`)."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().force_stop(bundle_id))
+        _record("terminate_app", bundle_id)
+        return f"terminated {bundle_id}"
     _session_post("/wda/apps/terminate", {"bundleId": bundle_id})
     _record("terminate_app", bundle_id)
     return f"terminated {bundle_id}"
 
 
-@mcp.tool()
 def ios_activate_app(bundle_id: str) -> str:
-    """Bring an already-running app to the foreground by bundle id."""
+    """Bring an already-running app to the foreground by bundle id (on Android,
+    this launches the package, which brings an existing task to the front)."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().launch(bundle_id))
+        _record("activate_app", bundle_id)
+        return f"activated {bundle_id}"
     _session_post("/wda/apps/activate", {"bundleId": bundle_id})
     _record("activate_app", bundle_id)
     return f"activated {bundle_id}"
 
 
-@mcp.tool()
 def ios_app_state(bundle_id: str) -> str:
     """Report an app's running state as JSON: not-installed / not-running /
-    background / foreground (WDA numeric code included)."""
+    background / foreground (WDA numeric code included). On Android the code
+    follows the same scale: 0, 1, 3 and 4 respectively. On Android a helper package
+    in front (for example com.android.settings.intelligence during a Settings
+    search) makes the main app report background or not-running."""
+    if _IS_ANDROID:
+        state = _android_call(lambda: _android().app_state(bundle_id))
+        code = {"not-installed": 0, "not-running": 1, "background": 3,
+                "foreground": 4}[state]
+        _record("app_state", f"{bundle_id}: {state}")
+        return json.dumps({"bundleId": bundle_id, "state": state, "code": code})
     j = _session_post("/wda/apps/state", {"bundleId": bundle_id})
     code = j.get("value")
     names = {0: "not-installed", 1: "not-running", 2: "background-suspended",
@@ -1563,9 +1827,12 @@ def ios_app_state(bundle_id: str) -> str:
     return json.dumps({"bundleId": bundle_id, "state": state, "code": code})
 
 
-@mcp.tool()
 def ios_open_url(url: str) -> str:
     """Open a URL or deep link (https://… or myapp://…) on the device."""
+    if _IS_ANDROID:
+        _android_call(lambda: _android().open_url(url))
+        _record("open_url", url)
+        return f"opened {url}"
     _session_post("/url", {"url": url})
     _record("open_url", url)
     return f"opened {url}"
@@ -1589,7 +1856,6 @@ def _simctl_pbcopy(text: str) -> None:
         raise RuntimeError(f"simctl pbcopy failed: {stderr or r.returncode}")
 
 
-@mcp.tool()
 def ios_clipboard_set(text: str) -> str:
     """Set the device clipboard to `text`.
 
@@ -1598,7 +1864,12 @@ def ios_clipboard_set(text: str) -> str:
     fails. On a physical device, iOS grants pasteboard access only while
     WebDriverAgent is foreground; with another app in front this may be
     ignored — call after a WDA-owned screen or expect a no-op.
+    Unsupported on Android for now (raises kind=unsupported).
     """
+    if _IS_ANDROID:
+        raise MCPToolError(
+            "Clipboard on Android arrives with the scrcpy channel in a later phase.",
+            kind=ErrorKind.UNSUPPORTED)
     if _IS_SIM:
         _sim_udid()
         try:
@@ -1616,15 +1887,19 @@ def ios_clipboard_set(text: str) -> str:
     return f"set clipboard ({len(text)} chars)"
 
 
-@mcp.tool()
 def ios_clipboard_get() -> str:
     """Read the device clipboard (plaintext).
 
     On the simulator, the clipboard is read via `simctl pbpaste` (session-free,
     no WDA-foreground caveat), falling back to WDA if simctl is unavailable or
     fails. On a physical device, the same foreground caveat as
-    ios_clipboard_set applies.
+    ios_clipboard_set applies. Unsupported on Android for now (raises
+    kind=unsupported).
     """
+    if _IS_ANDROID:
+        raise MCPToolError(
+            "Clipboard on Android arrives with the scrcpy channel in a later phase.",
+            kind=ErrorKind.UNSUPPORTED)
     if _IS_SIM:
         _sim_udid()
         try:
@@ -1664,7 +1939,6 @@ def _ios_bin() -> str:
     return "ios"
 
 
-@mcp.tool()
 def ios_install_app(path: str) -> str:
     """Install an app on the current target (see IMIRROR_TARGET).
 
@@ -1673,7 +1947,12 @@ def ios_install_app(path: str) -> str:
     Simulator: installs a simulator-SDK .app via `xcrun simctl install booted`.
     A device .ipa will NOT run on a simulator — build the app for the simulator
     SDK. Shell-out (not WDA); degrades with a clear error if the tool is absent.
+    Android: installs an .apk via `adb install -r`.
     """
+    if _IS_ANDROID:
+        _android_call(lambda: _android().install(path))
+        _record("install_app", path)
+        return f"installed {os.path.basename(path)}"
     if not os.path.exists(path):
         raise RuntimeError(f"No such file: {path}")
     if _IS_SIM:
@@ -1856,7 +2135,6 @@ def _stop_sim_recording() -> tuple[str | None, str]:
 atexit.register(_stop_sim_recording)
 
 
-@mcp.tool()
 def sim_push(bundle_id: str, payload_json: str) -> str:
     """(Simulator only) Deliver a push notification to `bundle_id`.
 
@@ -1883,7 +2161,6 @@ def sim_push(bundle_id: str, payload_json: str) -> str:
     return f"pushed to {bundle_id}"
 
 
-@mcp.tool()
 def sim_privacy(action: str, service: str, bundle_id: str = "") -> str:
     """(Simulator only) Grant, revoke, or reset a privacy permission without
     tapping the system consent dialog.
@@ -1903,7 +2180,6 @@ def sim_privacy(action: str, service: str, bundle_id: str = "") -> str:
     return f"{action} {service}" + (f" for {bundle_id}" if bundle_id else "")
 
 
-@mcp.tool()
 def sim_status_bar(time: str = "9:41", clear: bool = False) -> str:
     """(Simulator only) Override the status bar for clean screenshots — full
     signal/wifi bars, 100% battery, and a fixed `time` (default 9:41).
@@ -1924,7 +2200,6 @@ def sim_status_bar(time: str = "9:41", clear: bool = False) -> str:
 
 # ---- Test-run recording & report -----------------------------------------------
 
-@mcp.tool()
 def ios_start_run(label: str = "test") -> str:
     """Begin recording a test run so a report can be generated at the end.
 
@@ -1949,11 +2224,18 @@ def ios_start_run(label: str = "test") -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_dir = os.path.join(base, f"{stamp}-{slug}")
     os.makedirs(run_dir, exist_ok=True)
-    device = ios_ver = None
+    device = os_label = None
     try:                                  # best-effort header info; don't fail the run
-        _, st = _req("GET", "/status")
-        v = st.get("value", {})
-        device, ios_ver = v.get("device"), v.get("os", {}).get("version")
+        if _IS_ANDROID:
+            info = _android().device_info()
+            device = info.get("model")
+            os_label = f"Android {info['android']}" if info.get("android") else None
+        else:
+            _, st = _req("GET", "/status")
+            v = st.get("value", {})
+            device = v.get("device")
+            ios_ver = v.get("os", {}).get("version")
+            os_label = f"iOS {ios_ver}" if ios_ver else None
     except Exception:
         pass
     # Hold the recorder lock across the whole stop -> reset -> start handoff so
@@ -1965,7 +2247,7 @@ def ios_start_run(label: str = "test") -> str:
     with _recorder_lock:
         _stop_sim_recording()
         _run.update(active=True, dir=run_dir, label=label, started=time.time(),
-                    device=device, ios=ios_ver, steps=[], cap_noted=False,
+                    device=device, os=os_label, steps=[], cap_noted=False,
                     recorder=None, recording=None)
         if _IS_SIM:
             # Best-effort: a failed recorder start must never fail the run or
@@ -1974,7 +2256,6 @@ def ios_start_run(label: str = "test") -> str:
     return f"{warn}recording run '{label}' -> {run_dir}"
 
 
-@mcp.tool()
 def ios_run_note(text: str, status: str = "info") -> str:
     """Add a checkpoint/annotation to the active run's timeline.
 
@@ -1992,7 +2273,6 @@ def ios_run_note(text: str, status: str = "info") -> str:
     return f"noted ({status}): {text}"
 
 
-@mcp.tool()
 def ios_run_section(title: str) -> str:
     """Start a named section in the active run (e.g. a test area or scenario).
 
@@ -2009,7 +2289,6 @@ def ios_run_section(title: str) -> str:
     return f"section: {title}"
 
 
-@mcp.tool()
 def ios_finish_run(video: str = "gif") -> str:
     """Finish the active run and write an HTML report.
 
@@ -2057,14 +2336,13 @@ def ios_finish_run(video: str = "gif") -> str:
     return path
 
 
-@mcp.tool()
 @_recorded
 def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
     """Assert an element with the given visible label/name/value is present.
 
     Polls up to `timeout_s`. Records a PASS note on success; on timeout the
     @_recorded decorator logs the fail step (with a structured verdict) when
-    this raises. Raises on failure.
+    this raises. Raises on failure. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -2088,14 +2366,13 @@ def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
         time.sleep(0.5)
 
 
-@mcp.tool()
 @_recorded
 def ios_assert_not_visible(text: str, timeout_s: float = 3.0) -> str:
     """Assert an element with the given text is ABSENT (waits until it's gone).
 
     Polls up to `timeout_s` for the element to disappear. Records a PASS note
     on success; on timeout the @_recorded decorator logs the fail step (with
-    a structured verdict) when this raises. Raises on failure.
+    a structured verdict) when this raises. Raises on failure. On Android, timeout_s is checked between screen dumps (live median 2.5 s each), so a call can run past timeout_s by about one dump.
     """
     deadline = time.monotonic() + max(0.0, timeout_s)
     attempts = 0
@@ -2218,7 +2495,6 @@ def _validate_seq_step(i: int, step: Any) -> None:
                             kind=ErrorKind.VALIDATION)
 
 
-@mcp.tool()
 @_recorded
 def ios_run_sequence(steps: list[dict]) -> str:
     """Run a batch of interaction steps in one call, stopping at the first failure.
@@ -2330,7 +2606,8 @@ def _make_timelapse(fmt: str) -> tuple[str | None, str]:
 
 
 def _ffmpeg(args: list[str]) -> None:
-    subprocess.run(["ffmpeg", "-y", *args], check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", *args], check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL)
 
 
 def _screenshot_img(name: str, alt: str) -> str:
@@ -2517,7 +2794,7 @@ def _render_report(ended: float, clip: str | None = None, clip_note: str = "") -
     title = html.escape(_run["label"] or "test")
     meta = " · ".join(filter(None, [
         f"device: {html.escape(_run['device'])}" if _run["device"] else "",
-        f"iOS {html.escape(_run['ios'])}" if _run["ios"] else "",
+        html.escape(_run["os"]) if _run["os"] else "",
         time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
         f"{ended - started:.1f}s",
         f"{action_steps} steps · {shots} screenshots · {fails} failures",
@@ -2668,6 +2945,43 @@ _REPORT_CSS = """
 """
 
 
+# Cross-platform tool suffixes. Each is implemented by the `ios_<suffix>`
+# function below and registered as `device_<suffix>` (plus a deprecated
+# `ios_<suffix>` alias on the iOS targets).
+TOOL_NAMES = [
+    "status", "alert", "window_size", "screenshot", "source", "await_idle",
+    "tap", "swipe", "scroll", "scroll_to", "type", "press_button",
+    "find_and_tap", "wait_for", "orientation", "launch_app", "terminate_app",
+    "activate_app", "app_state", "open_url", "clipboard_set", "clipboard_get",
+    "install_app", "start_run", "run_note", "run_section", "finish_run",
+    "assert_visible", "assert_not_visible", "run_sequence",
+]
+_SIM_TOOL_NAMES = ["sim_push", "sim_privacy", "sim_status_bar"]
+
+
+def _register_tools(server: FastMCP, target: str) -> None:
+    """Register the tool profile for `target` on `server`.
+
+    Every target gets `device_<suffix>`. device and simulator also keep the
+    old `ios_<suffix>` names as deprecated aliases, and simulator adds the
+    sim_* helpers. The Python functions keep their `ios_` names, so
+    `@_recorded` wraps exactly what is registered.
+    """
+    for suffix in TOOL_NAMES:
+        fn = globals()["ios_" + suffix]
+        doc = fn.__doc__ or ""
+        server.add_tool(fn, name="device_" + suffix, description=doc)
+        if target in ("device", "simulator"):
+            server.add_tool(fn, name="ios_" + suffix,
+                            description=f"Deprecated alias of device_{suffix}. " + doc)
+    if target == "simulator":
+        for name in _SIM_TOOL_NAMES:
+            server.add_tool(globals()[name], name=name)
+
+
+_register_tools(mcp, TARGET)
+
+
 def _autowda_bring_up() -> None:
     """Bring WDA up ourselves before serving, when IMIRROR_AUTOWDA is set.
 
@@ -2687,7 +3001,7 @@ def _autowda_bring_up() -> None:
     never spawns anything and the loopback guard above still runs first.
     """
     global WDA
-    if not os.environ.get("IMIRROR_AUTOWDA") or _IS_SIM:
+    if not os.environ.get("IMIRROR_AUTOWDA") or _IS_SIM or _IS_ANDROID:
         return
     bringup = wda_bringup.WDABringup(
         _ios_bin(),

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src=".github/assets/hero.svg" alt="iMirror — mirror and control a real iPhone from macOS while the phone stays live" width="100%">
+<img src=".github/assets/hero.svg" alt="iMirror: mirror and control a real iPhone or Android phone from macOS while the phone stays live" width="100%">
 
 # iMirror
 
@@ -9,7 +9,7 @@
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 [![Release](https://img.shields.io/github/v/release/kwamerex101/phone_screen_mirror?label=download)](https://github.com/kwamerex101/phone_screen_mirror/releases/latest)
 
-**Mirror a USB-connected iPhone to a macOS window and control it from the Mac — while the phone stays physically usable.**
+**Mirror a USB-connected iPhone or Android phone to a macOS window and control it from the Mac, while the phone stays physically usable.**
 
 </div>
 
@@ -34,10 +34,15 @@ Features:
   The preview follows screen-size and orientation changes and saves PNG screenshots.
 - **Audio routing.** Fast USB capture may route iPhone audio to the Mac.
   WebDriverAgent mode can fall back to MJPEG when USB video is unavailable.
+- **Android over adb (MCP).** The MCP server can also drive one USB-connected
+  Android phone (`imirror-android` profile) with the same `device_*` tools. It
+  needs adb and USB debugging, and was developed against a Samsung Galaxy A54 on
+  Android 17. See [mcp-server/README.md](mcp-server/README.md#running-against-an-android-phone).
 - **Toolbar** — Screenshot, an input status dot, Control, Settings, and Home.
 - **Control** — tap, drag, two-finger trackpad scroll (with flick detection),
   type, Home, driven from the preview.
-- **Agent control + test reports** — a full set of `ios_*` MCP tools, opt-in run
+- **Agent control + test reports** — a full set of `device_*` MCP tools (`ios_*` kept as
+  deprecated aliases on the iOS profiles), opt-in run
   recording, cover/TOC/infographics HTML reports (see
   [MCP server](#mcp-server-drive-the-phone-from-claude)).
 - **Direct USB** opens live video by default. On an Apple silicon Mac with
@@ -80,6 +85,20 @@ adapt automatically. Right: the **Settings (⚙)** popover — scroll-speed, the
 on-device **WebDriverAgent app status**, one-click **MCP server install**, and
 the app version/build. (This screenshot predates the current toolbar, which is
 now Screenshot, WDA, Control, Settings, Home.)
+
+<div align="center">
+
+<img src="docs/images/android-mirror.png" alt="Galaxy A54 mirrored live to the Mac" width="300">
+&nbsp;&nbsp;
+<img src="docs/images/android-settings.png" alt="iMirror Settings with an Android phone connected" width="330">
+
+</div>
+
+Android: a Samsung Galaxy A54 (Android 17) mirrored over USB with scrcpy, here
+showing its Calculator. With an Android phone connected, Settings leads with the
+**Android phone** section: the phone's status, the adb in use, the bundled scrcpy
+server version and the Android MCP install. The iPhone settings follow below.
+See [Android mirroring](#android-mirroring).
 
 ## Install
 
@@ -318,6 +337,42 @@ tools, plus simulator-only `sim_push` / `sim_privacy` / `sim_status_bar`.
 **Requires Xcode**; the packaged app bundles the WebDriverAgent source and builds
 it once with your Xcode on first Enable (cached afterward).
 
+**Android (optional).** The same server can drive a USB-connected Android phone
+over adb. Install adb (`brew install --cask android-platform-tools`), enable USB
+debugging on the phone, and use the **Android** row under **Settings (⚙) → MCP
+server** to register the `imirror-android` profile. Tools are the platform-neutral
+`device_*` names; the `ios_*` names on the iOS profiles are deprecated aliases and
+are planned for removal in server 1.5.0. Android is USB only, and clipboard tools
+are not supported yet. Details are in [mcp-server/README.md](mcp-server/README.md).
+
+## Android mirroring
+
+iMirror can mirror and control a USB-connected Android phone in the main window,
+using the [scrcpy](https://github.com/Genymobile/scrcpy) server (Apache-2.0).
+
+**Requirements.** adb (`brew install --cask android-platform-tools`), USB debugging
+turned on in the phone's developer options, and a tap on the "Allow USB debugging"
+prompt the first time you connect.
+
+**Works.** Live video, click, drag, scroll wheel, typing, Home, Back (right-click
+also goes Back), screenshots, and the Warp embed. With only one phone connected it
+is chosen automatically. When an iPhone and an Android phone are both connected, a
+toolbar switch picks which one to mirror.
+
+**Not yet.** Audio, wireless debugging, and live-streamed drags (a drag is sent when
+you release the mouse). Typing characters that scrcpy's text injection cannot
+produce (some accented letters, emoji) may be dropped silently; plain text types fine.
+
+**Background work.** iMirror checks for devices every 2 seconds and lists iPhones
+through go-ios at launch. On a Mac with adb installed, the adb poll also starts adb's
+background server if it is not already running.
+
+The app pushes the pinned scrcpy server to the phone, reaches it through an
+`adb forward` bound to 127.0.0.1, and removes the forward when the session ends.
+scrcpy's own cleanup deletes the pushed server file when it exits (best effort; a
+leftover file is overwritten on the next launch). See
+[SECURITY-AUDIT.md](SECURITY-AUDIT.md) for the checksum pin.
+
 ## Packaging / distribution
 
 ```bash
@@ -378,13 +433,16 @@ distribute the notarized DMG directly.
 
 iMirror is independent software and contains no scrcpy source; it was inspired by
 [scrcpy](https://github.com/Genymobile/scrcpy)'s "mirror + control over USB" idea
-and applies the equivalent approach to iOS. Control is built on two open-source
+and applies the equivalent approach to iOS. Control is built on open-source
 tools, fetched into `tools/` at build time (see [SECURITY-AUDIT.md](SECURITY-AUDIT.md)):
 
 - [go-ios](https://github.com/danielpaulus/go-ios) — MIT
 - [WebDriverAgent](https://github.com/appium/WebDriverAgent) — Apache-2.0
+- [scrcpy](https://github.com/Genymobile/scrcpy) server v5.1 (Android mirroring), Apache-2.0
 
-Distributions that bundle the `go-ios` binary should include its MIT notice.
+Distributions that bundle the `go-ios` binary should include its MIT notice, and
+those that bundle the scrcpy server should include its Apache-2.0 license (the
+packaged app ships it as `licenses/scrcpy-LICENSE.txt`).
 
 ## Author
 

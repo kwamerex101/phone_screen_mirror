@@ -470,6 +470,7 @@ def test_status_summarizes(mod, wda):
         "os": {"version": "17.4"}, "device": "iPhone"}}))
     out = json.loads(mod.ios_status())
     assert out == {"ready": True, "message": "ok", "ios": "17.4", "device": "iPhone",
+                   "platform": "ios", "coordinate_unit": "points",
                    "server_version": mod.__version__, "target": "device",
                    "wda_endpoint": mod.WDA, "selected_udid": os.environ.get("IMIRROR_UDID")}
 

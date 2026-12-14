@@ -12,6 +12,13 @@ its self-managed transport (userspace tunnel + runwda + forward + relay).
 
 ## Tools
 
+Every profile exposes platform-neutral `device_*` tools (table below). The iOS
+profiles (`imirror`, `imirror-sim`) also keep the older `ios_*` names as
+deprecated aliases for the same tools; they will be removed in server 1.5.0.
+Use `device_*` in new prompts and scripts. The Android profile has `device_*`
+names only. The table lists the `ios_*` spelling of each tool: swap the prefix
+for `device_`.
+
 | Tool | What it does |
 |------|--------------|
 | `ios_status` | WDA ready? + iOS version / device name |
@@ -34,6 +41,17 @@ its self-managed transport (userspace tunnel + runwda + forward + relay).
 | `sim_push(bundle_id, payload_json)` | *(simulator only)* deliver a push notification from an APNs payload |
 | `sim_privacy(action, service, bundle_id)` | *(simulator only)* grant/revoke/reset a permission without the consent dialog |
 | `sim_status_bar(time, clear)` | *(simulator only)* freeze the status bar (full bars, 100%, fixed time) for clean screenshots |
+
+The `device_*` tools are: `device_status`, `device_alert`, `device_window_size`,
+`device_screenshot`, `device_source`, `device_await_idle`, `device_tap`,
+`device_swipe`, `device_scroll`, `device_scroll_to`, `device_type`,
+`device_press_button`, `device_find_and_tap`, `device_wait_for`,
+`device_orientation`, `device_launch_app`, `device_terminate_app`,
+`device_activate_app`, `device_app_state`, `device_open_url`,
+`device_clipboard_set`, `device_clipboard_get`, `device_install_app`,
+`device_start_run`, `device_run_note`, `device_run_section`,
+`device_finish_run`, `device_assert_visible`, `device_assert_not_visible`, and
+`device_run_sequence`. The `sim_*` tools appear only on the simulator profile.
 
 ## Setup
 
@@ -108,6 +126,41 @@ runner only works when `xcodebuild` starts it (the script does this); launched
 standalone it crashes at load with a `Library not loaded: …lib_TestingInterop.dylib`
 dyld error. If you see that dialog, click **Ignore** and start WDA via the script.
 
+## Running against an Android phone
+
+Set `IMIRROR_TARGET=android` (the `imirror-android` profile) to drive one
+USB-connected Android phone over adb. It uses the same `device_*` tools; no
+WebDriverAgent or iMirror app is involved. It was developed against a Samsung
+Galaxy A54 on Android 17.
+
+1. Install adb: `brew install --cask android-platform-tools`.
+2. On the phone, enable Developer options and USB debugging, connect it over
+   USB, and accept the "Allow USB debugging?" prompt on the phone.
+3. Register the server with `IMIRROR_TARGET=android` in its environment (the Mac
+   app's Settings has an Android install row that does this).
+
+How the server finds adb, in order: `IMIRROR_ADB`, `PATH`, `/opt/homebrew/bin/adb`,
+`/usr/local/bin/adb`, `~/Library/Android/sdk/platform-tools/adb`.
+
+Android specifics:
+
+- **Several devices:** if more than one device is attached (emulators count), set
+  `IMIRROR_ANDROID_SERIAL` to the serial from `adb devices` to pick one.
+- **USB only:** wireless debugging, `adb connect`, and remote adb servers are
+  refused.
+- **Coordinates are device pixels**, not points. `device_status` reports
+  `coordinate_unit`.
+- **`device_type` is ASCII only.**
+- **`device_press_button`** accepts `home`, `back`, `volumeUp`, `volumeDown`,
+  `power`, `enter`, and `appSwitch`.
+- **`device_orientation`** accepts `PORTRAIT`, `LANDSCAPE`, and `AUTO`. `AUTO`
+  turns auto-rotate back on.
+- **Clipboard tools** (`device_clipboard_set`, `device_clipboard_get`) are not
+  supported on Android yet.
+- **`device_alert`** handles runtime permission dialogs.
+- **`timeout_s`** on `device_wait_for` and similar tools is checked between screen
+  dumps, so a wait can run past `timeout_s` by up to one dump.
+
 ## Test reports (opt-in)
 
 The server can record a **test run** and emit a self-contained HTML report — a
@@ -143,7 +196,7 @@ The unit tests stub the HTTP layer, so no device or WebDriverAgent is needed:
 
 ```bash
 mcp-server/.venv/bin/pip install pytest
-mcp-server/.venv/bin/python -m pytest mcp-server/test_imirror_mcp.py
+mcp-server/.venv/bin/python -m pytest mcp-server/test_imirror_mcp.py mcp-server/test_android_backend.py
 ```
 
 ## Security
