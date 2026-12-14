@@ -73,6 +73,13 @@ but is not built or shipped.
 - The server only listens on a per-session abstract socket on the phone; the Mac
   reaches it through `adb forward` bound to 127.0.0.1 (listener verified with
   `lsof` during the spike, see `Tests/iMirrorCoreTests/Fixtures/scrcpy/README.md`).
+- What runs on the phone: only that one jar, via `app_process` as the adb shell
+  user, with no root. It is pushed to `/data/local/tmp/scrcpy-server-imirror.jar`
+  and overwritten on each launch; it is not deleted when the session ends (it is
+  inert unless started). iMirror installs no APK and changes no phone settings.
+- Cleanup: the `adb forward` is removed when the session stops or the app quits,
+  the server child is terminated, and a stale server from a previous session is
+  killed before the next launch.
 - The protocol requires an exact client/server version match, so a bump means
   changing the script, `ScrcpyProtocol.serverVersion`, and the captured fixtures.
 

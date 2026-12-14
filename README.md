@@ -331,6 +331,27 @@ server** to register the `imirror-android` profile. Tools are the platform-neutr
 are planned for removal in server 1.5.0. Android is USB only, and clipboard tools
 are not supported yet. Details are in [mcp-server/README.md](mcp-server/README.md).
 
+## Android mirroring
+
+iMirror can mirror and control a USB-connected Android phone in the main window,
+using the [scrcpy](https://github.com/Genymobile/scrcpy) server (Apache-2.0).
+
+**Requirements.** adb (`brew install --cask android-platform-tools`), USB debugging
+turned on in the phone's developer options, and a tap on the "Allow USB debugging"
+prompt the first time you connect.
+
+**Works.** Live video, click, drag, scroll wheel, typing, Home, Back (right-click
+also goes Back), screenshots, and the Warp embed. With only one phone connected it
+is chosen automatically. When an iPhone and an Android phone are both connected, a
+toolbar switch picks which one to mirror.
+
+**Not yet.** Audio, wireless debugging, and live-streamed drags (a drag is sent when
+you release the mouse).
+
+The app pushes the pinned scrcpy server to the phone, reaches it through an
+`adb forward` bound to 127.0.0.1, and removes both when the session ends. See
+[SECURITY-AUDIT.md](SECURITY-AUDIT.md) for the checksum pin.
+
 ## Packaging / distribution
 
 ```bash
@@ -391,13 +412,16 @@ distribute the notarized DMG directly.
 
 iMirror is independent software and contains no scrcpy source; it was inspired by
 [scrcpy](https://github.com/Genymobile/scrcpy)'s "mirror + control over USB" idea
-and applies the equivalent approach to iOS. Control is built on two open-source
+and applies the equivalent approach to iOS. Control is built on open-source
 tools, fetched into `tools/` at build time (see [SECURITY-AUDIT.md](SECURITY-AUDIT.md)):
 
 - [go-ios](https://github.com/danielpaulus/go-ios) — MIT
 - [WebDriverAgent](https://github.com/appium/WebDriverAgent) — Apache-2.0
+- [scrcpy](https://github.com/Genymobile/scrcpy) server v5.1 (Android mirroring), Apache-2.0
 
-Distributions that bundle the `go-ios` binary should include its MIT notice.
+Distributions that bundle the `go-ios` binary should include its MIT notice, and
+those that bundle the scrcpy server should include its Apache-2.0 license (the
+packaged app ships it as `licenses/scrcpy-LICENSE.txt`).
 
 ## Author
 

@@ -24,7 +24,8 @@ CONFIG="${1:-debug}"   # debug | release
 
 # Dev runs mirror Android with the pinned scrcpy server from the tree (the app checks
 # IMIRROR_SCRCPY_SERVER first). `open` does not pass the shell environment, hence --env.
-SCRCPY_SERVER="${IMIRROR_SCRCPY_SERVER:-$ROOT/tools/scrcpy-server/scrcpy-server-v5.1}"
+SCRCPY_VERSION="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/scripts/fetch-scrcpy-server.sh")"
+SCRCPY_SERVER="${IMIRROR_SCRCPY_SERVER:-$ROOT/tools/scrcpy-server/scrcpy-server-v${SCRCPY_VERSION}}"
 OPEN_ENV=()
 if [[ -f "$SCRCPY_SERVER" ]]; then
     export IMIRROR_SCRCPY_SERVER="$SCRCPY_SERVER"

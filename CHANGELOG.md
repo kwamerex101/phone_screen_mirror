@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-14
+
+- Mirror and control a USB-connected Android phone in the main window. It shows
+  live video and takes click, drag, scroll wheel, typing, Home, Back (right-click
+  also goes Back), and screenshots. It also embeds in Warp.
+- Pick the phone automatically. When an iPhone and an Android phone are both
+  connected, a toolbar switch chooses which one to mirror.
+- Bundle the scrcpy 5.1 server (Apache-2.0, checksum-pinned) and its license. The
+  app pushes it to the phone over adb and reaches it through a loopback-only
+  forward. Install adb with `brew install --cask android-platform-tools`.
+- Not yet supported on Android: audio, wireless debugging, and live-streamed
+  drags (a drag is sent when you release the mouse).
 
 - Add an Android row to the MCP install section in Settings. It registers an
   `imirror-android` server and writes `IMIRROR_ADB` into the config when it
