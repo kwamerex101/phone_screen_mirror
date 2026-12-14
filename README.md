@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src=".github/assets/hero.svg" alt="iMirror — mirror and control a real iPhone from macOS while the phone stays live" width="100%">
+<img src=".github/assets/hero.svg" alt="iMirror: mirror and control a real iPhone or Android phone from macOS while the phone stays live" width="100%">
 
 # iMirror
 
