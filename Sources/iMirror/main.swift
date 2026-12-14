@@ -36,6 +36,8 @@ final class PreviewView: NSView {
     /// Displays decoded WDA-MJPEG frames (plain CGImages).
     private let imageLayer = CALayer()
     private let captureLayer = AVCaptureVideoPreviewLayer()
+    /// Decoded Android frames (shown only while an Android phone is the target).
+    private let androidLayer = AVSampleBufferDisplayLayer()
 
     /// Accent ring shown while Control is armed. Non-interactive, sits above
     /// the image and below tap ripples (added later as sublayers).
@@ -52,6 +54,8 @@ final class PreviewView: NSView {
     var onDrag: (([CGPoint], _ flick: Bool) -> Void)?   // path + fast-release flag
     var onScroll: ((_ at: CGPoint, _ delta: CGVector) -> Void)?  // trackpad scroll
     var onType: ((String) -> Void)?
+    /// Right click; return true when handled (otherwise AppKit's default runs).
+    var onSecondaryClick: ((CGPoint) -> Bool)?
 
     private var downPoint: CGPoint?
     private var dragSamples: [(p: CGPoint, t: TimeInterval)] = []
@@ -70,6 +74,10 @@ final class PreviewView: NSView {
         captureLayer.frame = bounds
         captureLayer.isHidden = true
         layer?.addSublayer(captureLayer)
+        androidLayer.videoGravity = .resizeAspect
+        androidLayer.frame = bounds
+        androidLayer.isHidden = true
+        layer?.addSublayer(androidLayer)
 
         controlRing.fillColor = nil
         controlRing.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
@@ -85,6 +93,7 @@ final class PreviewView: NSView {
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
         captureLayer.frame = bounds
+        androidLayer.frame = bounds
         controlRing.frame = bounds
         controlRing.path = CGPath(rect: bounds.insetBy(dx: 1, dy: 1), transform: nil)
         CATransaction.commit()
@@ -125,6 +134,42 @@ final class PreviewView: NSView {
         captureLayer.isHidden = true
         imageLayer.contents = nil
         lastFrameSize = nil
+    }
+
+    var isShowingAndroid: Bool { !androidLayer.isHidden }
+
+    /// Shows the Android layer at `size` (video pixels) and makes it the frame size for input mapping.
+    func showAndroid(size: CGSize) {
+        captureLayer.isHidden = true
+        imageLayer.contents = nil
+        androidLayer.isHidden = false
+        if lastFrameSize != size {
+            downPoint = nil
+            dragSamples = []
+            resetScroll()
+        }
+        lastFrameSize = size
+    }
+
+    /// Displays a decoded Android frame. Main thread only.
+    func showAndroidFrame(_ buffer: CVPixelBuffer) {
+        let renderer = androidLayer.sampleBufferRenderer
+        if renderer.status == .failed { renderer.flush() }
+        guard let sample = makeImmediateSampleBuffer(from: buffer) else { return }
+        renderer.enqueue(sample)
+        if androidLayer.isHidden || lastFrameSize == nil {
+            showAndroid(size: CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
+        }
+    }
+
+    func hideAndroid() {
+        androidLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        guard !androidLayer.isHidden else { return }
+        androidLayer.isHidden = true
+        lastFrameSize = nil
+        downPoint = nil
+        dragSamples = []
+        resetScroll()
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -189,6 +234,10 @@ final class PreviewView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         downPoint = p
         dragSamples = [(p, event.timestamp)]
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if onSecondaryClick?(convert(event.locationInWindow, from: nil)) != true { super.rightMouseDown(with: event) }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -316,6 +365,8 @@ private extension NSToolbarItem.Identifier {
     static let control    = NSToolbarItem.Identifier("control")
     static let settings   = NSToolbarItem.Identifier("settings")
     static let home       = NSToolbarItem.Identifier("home")
+    static let target     = NSToolbarItem.Identifier("target")
+    static let back       = NSToolbarItem.Identifier("back")
 }
 
 // MARK: - App delegate
@@ -438,6 +489,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private var embedActivity: NSObjectProtocol?
     private var signalSources: [DispatchSourceSignal] = []
 
+    // Android target (see the "Mirror target" extension). One source at a time: while an Android
+    // phone is the target the iPhone path is suspended, and the reverse.
+    private let android = AndroidMirrorController()
+    private lazy var targets = MirrorTargetCoordinator(
+        startIPhone: { [weak self] in self?.resumeIPhone() },
+        stopIPhone: { [weak self] in self?.suspendIPhone() },
+        startAndroid: { [weak self] serial in self?.startAndroid(serial: serial) },
+        stopAndroid: { [weak self] in self?.stopAndroid() })
+    private let iPhoneProbe = IPhoneCapturePresence()
+    private var iPhoneSuspended = false
+    private var iPhonePresent = false
+    private var androidStatus = AndroidMirrorController.Status.idle
+    private var androidDevices: [AndroidDevice] = []
+    private var androidSerial: String?
+    private var androidModel = "Android phone"
+    private var androidHasFrame = false
+    private var androidPollingArmed = false
+    private var androidPolling = false
+    private var appActivityObservers: [NSObjectProtocol] = []
+    private let targetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let targetMenuItem = NSMenuItem(title: "Phone", action: nil, keyEquivalent: "")
+    private let emptyStateAndroidHint = NSTextField(wrappingLabelWithString: "")
+    private let androidRetryButton = NSButton(title: "Retry", target: nil, action: nil)
+    private let androidAdbLabel = NSTextField(wrappingLabelWithString: "")
+    private let androidServerLabel = NSTextField(wrappingLabelWithString: "")
+    private var androidLive: Bool {
+        if case .live = androidStatus { return true }
+        return false
+    }
+
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -493,6 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             }
         }
         applyControlMode()
+        startAndroidSupport()
         startEmbedServer()
     }
 
@@ -512,6 +594,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         mjpeg?.stop()
         usbCapture?.stop()
         simController.shutdown()
+        iPhoneProbe.stop()
+        android.stopAndWait(timeout: 2)
     }
 
     // MARK: UI
@@ -693,7 +777,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         hint.isSelectable = false
         hint.preferredMaxLayoutWidth = 300
 
-        let stack = NSStackView(views: [icon, title, hint])
+        let androidHint = emptyStateAndroidHint
+        androidHint.font = .systemFont(ofSize: 11)
+        androidHint.textColor = .tertiaryLabelColor
+        androidHint.alignment = .center
+        androidHint.isSelectable = false
+        androidHint.preferredMaxLayoutWidth = 300
+        androidHint.isHidden = true
+
+        androidRetryButton.bezelStyle = .rounded
+        androidRetryButton.target = self
+        androidRetryButton.action = #selector(retryAndroid)
+        androidRetryButton.isHidden = true
+
+        let stack = NSStackView(views: [icon, title, hint, androidHint, androidRetryButton])
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 6
@@ -745,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.screenshot, .health, .control, .settings, .home, .flexibleSpace, .space]
+        [.screenshot, .target, .health, .control, .settings, .back, .home, .flexibleSpace, .space]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
@@ -792,6 +889,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                                   #selector(pressHome), enabled: false)
             return homeItem
 
+        case .target:
+            let item = NSToolbarItem(itemIdentifier: .target)
+            item.label = "Phone"
+            item.toolTip = "Choose which phone to mirror"
+            item.view = targetPopup
+            item.menuFormRepresentation = targetMenuItem
+            return item
+
+        case .back:
+            return actionItem(.back, "Back", "chevron.backward", #selector(pressBack), enabled: androidLive)
+
         default:
             return nil
         }
@@ -800,7 +908,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     // MARK: Screenshot
 
     @objc private func takeScreenshot() {
-        guard hasVideoFrame else {
+        let androidSource = targets.isAndroidActive ? android : nil
+        guard androidSource == nil ? hasVideoFrame : androidHasFrame else {
             setStatus("No frame yet — wait for the mirror to start.")
             return
         }
@@ -815,7 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         // feel instant. Only the status update hops back to main.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            guard let cgImage = capture?.screenshot() ?? fallback else { return }
+            guard let cgImage = androidSource?.screenshot() ?? capture?.screenshot() ?? fallback else { return }
             let rep = NSBitmapImageRep(cgImage: cgImage)
             guard let png = rep.representation(using: .png, properties: [:]) else {
                 DispatchQueue.main.async { self.setStatus("Screenshot failed (could not encode PNG).") }
@@ -837,18 +946,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     private func wireInput() {
         previewView.onTap = { [weak self] viewPoint in
-            guard let self, self.controlEnabled, let p = self.devicePoint(fromViewPoint: viewPoint) else { return }
-            self.sendTap(at: p)
+            guard let self, self.controlEnabled else { return }
+            if self.targets.isAndroidActive {
+                guard let p = self.androidPoint(fromViewPoint: viewPoint) else { return }
+                self.android.tap(at: p)
+            } else {
+                guard let p = self.devicePoint(fromViewPoint: viewPoint) else { return }
+                self.sendTap(at: p)
+            }
             self.previewView.flashTap(at: viewPoint)   // local acknowledgment
         }
         previewView.onDrag = { [weak self] viewPath, flick in
             guard let self, self.controlEnabled else { return }
+            if self.targets.isAndroidActive {
+                // The controller replays every point at 120 Hz, so keep the path's own timing.
+                let path = downsample(viewPath, max: 360).compactMap { self.androidPoint(fromViewPoint: $0) }
+                if path.count >= 2 { self.android.drag(path: path) }
+                return
+            }
             let devicePath = downsample(viewPath, max: 24)
                 .compactMap { self.devicePoint(fromViewPoint: $0) }
             guard devicePath.count >= 2 else { return }
             self.sendDrag(devicePath, flick: flick)
         }
         previewView.onScroll = { [weak self] viewPoint, viewDelta in
+            if let self, self.controlEnabled, self.targets.isAndroidActive {
+                // PreviewView reports finger-up as dy > 0; the controller takes macOS natural deltas.
+                guard let p = self.androidPoint(fromViewPoint: viewPoint) else { return }
+                self.android.scroll(at: p, delta: CGVector(dx: viewDelta.dx, dy: -viewDelta.dy))
+                return
+            }
             guard let self, self.controlEnabled,
                   let start = self.devicePoint(fromViewPoint: viewPoint) else { return }
             guard let frameSize = self.previewView.lastFrameSize else { return }
@@ -860,7 +987,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         }
         previewView.onType = { [weak self] text in
             guard let self, self.controlEnabled else { return }
-            self.sendText(text)
+            if self.targets.isAndroidActive { self.sendAndroidTyped(text) } else { self.sendText(text) }
+        }
+        previewView.onSecondaryClick = { [weak self] _ in
+            guard let self, self.targets.isAndroidActive else { return false }
+            if self.controlEnabled { self.android.back() }
+            return true
         }
     }
 
@@ -985,6 +1117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// changes nothing. In that state, a tap is the user explicitly asking to
     /// retry, so re-arm the ladder and kick a chain restart directly.
     @objc private func forceProbe() {
+        if targets.isAndroidActive {
+            if androidStatus == .lost { retryAndroid() }
+            return
+        }
         if controlMode == .wired { probeWired(); return }
         if waitingForDevice {
             devicePresence.sampleIfDue(force: true)
@@ -1404,6 +1540,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private var healthDotColor: NSColor?
 
     private func updateHealthDot() {
+        if targets.isAndroidActive {
+            switch androidStatus {
+            case .live:
+                setHealthDot(.systemGreen, tip: "Android phone mirroring", a11y: "Android connected", pulsing: false)
+            case .connecting, .idle:
+                setHealthDot(.systemYellow, tip: "Connecting to the Android phone", a11y: "Android connecting", pulsing: true)
+            case .lost:
+                setHealthDot(.systemRed, tip: "Lost connection to the phone. Click to retry.",
+                             a11y: "Android disconnected", pulsing: false)
+            case .adbMissing, .serverMissing, .unauthorized:
+                setHealthDot(.systemRed, tip: AndroidStatusText.line(for: androidStatus, model: androidModel) ?? "",
+                             a11y: "Android unavailable", pulsing: false)
+            }
+            return
+        }
         if controlMode == .wired {
             let detail: String
             switch wiredState {
@@ -1475,6 +1626,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     @objc private func toggleControl() {
+        if targets.isAndroidActive {
+            // No WDA preconditions on Android: Control arms as soon as frames are live.
+            controlEnabled = androidLive && controlSwitch.state == .on
+            controlSwitch.state = controlEnabled ? .on : .off
+            previewView.controlActive = controlEnabled
+            if !controlEnabled { previewView.resetScroll() }
+            setStatus(!androidLive ? "Control is unavailable until the Android phone is mirroring."
+                      : controlEnabled ? "Control on. Clicks and keys drive the phone." : "Control off. Mirror only.")
+            return
+        }
         // Only allow arming control when actually connected.
         guard controlMode == .wired ? wiredReady : health == .connected else {
             controlSwitch.state = .off
@@ -1513,6 +1674,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         modeRequirementsLabel.stringValue = controlMode == .wired
             ? "For Mac control, use macOS 27, Xcode 27, and iOS 27 or later. Connect by USB, unlock and trust the Mac, then enable Developer Mode on the iPhone."
             : "Use a runner signed for this iPhone. iMirror starts it automatically and can install a compatible bundled runner. iOS may show an Automation Running overlay."
+        // While an Android phone is mirrored the new mode is stored and applied on switching back.
+        guard !iPhoneSuspended else { return }
         automationCallbacks.invalidate()
         wiredControl.reset()
         disarmControl()
@@ -1580,7 +1743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     private func probeWired() {
-        guard controlMode == .wired, !settingUpWired else { return }
+        guard controlMode == .wired, !settingUpWired, !iPhoneSuspended else { return }
         wiredControl.probe { [weak self] state in
             guard let self, self.controlMode == .wired, !self.settingUpWired else { return }
             let next = self.wiredSetupError.map(CoreDeviceControl.State.unavailable) ?? state
@@ -1596,6 +1759,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     private func setWiredState(_ state: CoreDeviceControl.State) {
+        // A late wired callback must not touch the controls or status of an Android session.
+        guard !iPhoneSuspended else { return }
         if state != wiredState {
             if case .ready = wiredState { wiredControl.reset() }
             disarmControl()
@@ -1646,12 +1811,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        if item.action == #selector(pressBack) { return targets.isAndroidActive && androidLive }
+        if targets.isAndroidActive {
+            if item.action == #selector(takeScreenshot) { return androidHasFrame }
+            if item.action == #selector(pressHome) { return androidLive }
+            return true
+        }
         if item.action == #selector(takeScreenshot) { return hasVideoFrame }
         if item.action == #selector(pressHome) { return controlMode == .wired ? wiredReady : health == .connected }
         return true
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if targets.isAndroidActive {
+            if menuItem.action == #selector(takeScreenshot) { return androidHasFrame }
+            if menuItem.action == #selector(pressHome) { return androidLive }
+        }
         if menuItem.action == #selector(takeScreenshot) { return hasVideoFrame }
         if menuItem.action == #selector(pressHome) { return controlMode == .wired ? wiredReady : health == .connected }
         if menuItem.action == #selector(toggleControlFromMenu) {
@@ -1666,6 +1841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     @objc private func showSettings() {
         if !settingsBuilt { buildSettingsPopover(); settingsBuilt = true }
         updateRunnerStatusLabel()   // refresh device/runner status each time it opens
+        updateAndroidSettingsLabels()
         if settingsPopover.isShown { settingsPopover.close(); return }
         // Anchor to the gear when it's on screen; if it overflowed into the `»` menu
         // its view is detached (no window), so fall back to the window content view.
@@ -1803,6 +1979,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         let androidTitle = NSTextField(labelWithString: "Android")
         androidTitle.font = .boldSystemFont(ofSize: 12)
         stack.addArrangedSubview(androidTitle)
+
+        for label in [androidAdbLabel, androidServerLabel] {
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = .secondaryLabelColor
+            label.preferredMaxLayoutWidth = columnWidth
+            stack.addArrangedSubview(label)
+        }
+        updateAndroidSettingsLabels()
 
         for v in androidMCP.views() { stack.addArrangedSubview(v) }
         androidMCP.refresh(updateLabel: true)
@@ -1968,6 +2152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     @objc private func pressHome() {
+        if targets.isAndroidActive { if androidLive { android.press(.home) }; return }
         if controlMode == .wired { sendWired([["home"]]) }
         else { wda?.home() }
     }
@@ -2068,6 +2253,7 @@ extension AppDelegate: EmbedBackend {
     }
 
     private var embedControlReady: Bool {
+        if targets.isAndroidActive { return androidLive && previewView.lastFrameSize != nil }
         if controlMode == .wired { return wiredReady }
         return automationEnabled && health == .connected && wda?.deviceSize != nil
             && previewView.lastFrameSize != nil
@@ -2076,7 +2262,8 @@ extension AppDelegate: EmbedBackend {
     func embedStatus(completion: @escaping (EmbedStatus) -> Void) {
         DispatchQueue.main.async { [self] in
             let info = embedFrames.info
-            let path = controlMode == .wired ? (CoreDeviceControl.supported ? "coredevice" : "none") : "wda"
+            let path = targets.isAndroidActive ? "scrcpy"
+                : controlMode == .wired ? (CoreDeviceControl.supported ? "coredevice" : "none") : "wda"
             completion(EmbedStatus(connected: info != nil, width: info?.width ?? 0, height: info?.height ?? 0,
                                    control: path, controlReady: embedControlReady,
                                    frameSeq: info?.seq ?? 0))
@@ -2089,6 +2276,10 @@ extension AppDelegate: EmbedBackend {
     func embedInput(_ input: EmbedInput, completion: @escaping (EmbedInputResult) -> Void) {
         DispatchQueue.main.async { [self] in
             guard embedControlReady else { completion(.controlNotReady); return }
+            if targets.isAndroidActive {
+                completion(embedAndroidInput(input))
+                return
+            }
             switch input {
             case .tap(let x, let y):
                 guard let p = devicePoint(fromNormalized: (x, y)) else { completion(.geometryNotReady); return }
@@ -2123,6 +2314,322 @@ extension AppDelegate: EmbedBackend {
             }
             completion()
         }
+    }
+}
+
+// MARK: - Mirror target (iPhone or Android)
+
+extension AppDelegate {
+    /// Wires the Android controller and the target coordinator. The adb poll starts after the first
+    /// iPhone presence check, so a phone of each kind at launch does not flip the window twice.
+    fileprivate func startAndroidSupport() {
+        android.onStatus = { [weak self] status in self?.androidStatusChanged(status) }
+        android.onDevices = { [weak self] devices in
+            guard let self else { return }
+            self.androidDevices = devices
+            self.targets.update(androids: devices)
+            self.refreshAndroidEmptyHint()
+        }
+        android.onFrame = { [weak self] buffer in self?.androidFrame(buffer) }
+        targets.onChange = { [weak self] in self?.refreshTargetUI() }
+
+        targetPopup.target = self
+        targetPopup.action = #selector(targetPicked(_:))
+        targetPopup.setAccessibilityLabel("Phone to mirror")
+        targetMenuItem.submenu = NSMenu(title: "Phone")
+
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            appActivityObservers.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main) { [weak self] _ in self?.updateAndroidPolling() })
+        }
+        iPhoneProbe.start(interval: AndroidMirrorController.pollInterval) { [weak self] in self?.presenceTick() }
+    }
+
+    /// iPhone presence: the passive capture-device check (works while the iPhone path is suspended)
+    /// or the running iPhone path's own evidence (video frames or a live WDA session).
+    private func presenceTick() {
+        iPhonePresent = iPhoneProbe.sawIPhone || mirroring || health == .connected
+        if !androidPollingArmed {
+            androidPollingArmed = true
+            updateAndroidPolling()
+        }
+        targets.update(iPhonePresent: iPhonePresent)
+        refreshAndroidEmptyHint()
+    }
+
+    /// The adb poll runs while the app is in front, while an Android phone is mirrored, and in embed mode.
+    private func updateAndroidPolling() {
+        let want = androidPollingArmed && (embedMode || NSApp.isActive || targets.isAndroidActive)
+        guard want != androidPolling else { return }
+        androidPolling = want
+        if want { android.startPolling() } else { android.stopPolling() }
+    }
+
+    // MARK: Coordinator actions
+
+    /// stopIPhone: the unplug teardown plus every iPhone timer and recovery path, so nothing can
+    /// restart an iPhone source while Android is shown.
+    private func suspendIPhone() {
+        iPhoneSuspended = true
+        automationEnabled = false           // inert Transport callbacks (runner install, unrecoverable)
+        automationCallbacks.invalidate()    // drops queued WDA probe and session completions
+        videoCallbacks.invalidate()         // drops queued USB and MJPEG frames
+        healthTimer?.invalidate()           // WDA probe loop (runWatchdog, checkMjpegWatchdog) or wired probe
+        healthTimer = nil
+        devicePresence.reset()
+        downStatusWorkItem?.cancel()
+        downStatusWorkItem = nil
+        wiredControl.reset()
+        disarmControl()
+        probing = false
+        creatingSession = false
+        installingRunner = false
+        waitingForDevice = false
+        transport.stop()                    // WDA chain, forwards and relay
+        mjpeg?.stop()
+        mjpeg = nil
+        lastFrame = nil
+        usbCapture?.stop()
+        usbCapture = nil
+        previewView.setCaptureSession(nil)
+        previewView.clearFrame()
+        embedFrames.clear()
+        mirroring = false
+        health = .down
+        downSince = nil
+        wda = nil
+        chainRecovery.reset()
+        wdaHardStopped = false
+        hadSuccessfulConnection = false
+        videoClock.clear()
+        mjpegBounced = false
+        mjpegEscalationCount = 0
+        screenshotItem?.isEnabled = false
+    }
+
+    /// startIPhone: the normal iPhone start for the selected control mode.
+    private func resumeIPhone() {
+        iPhoneSuspended = false
+        emptyStateTitle.stringValue = "No iPhone connected"
+        emptyStateHint.stringValue = "Plug in via USB, unlock, and tap “Trust.”"
+        setEmptyState(hidden: false)
+        applyControlMode()
+        refreshAndroidEmptyHint()
+    }
+
+    private func startAndroid(serial: String) {
+        androidSerial = serial
+        androidModel = androidDevices.first(where: { $0.serial == serial })?.model ?? "Android phone"
+        androidHasFrame = false
+        disarmControl()
+        previewView.clearFrame()
+        android.activate(serial: serial)
+        updateAndroidPolling()
+        showAndroidWaiting(.connecting)
+        setStatus(AndroidStatusText.line(for: .connecting, model: androidModel) ?? "")
+        updateHealthDot()
+        refreshAndroidEmptyHint()
+    }
+
+    private func stopAndroid() {
+        android.deactivate()
+        androidSerial = nil
+        androidHasFrame = false
+        previewView.hideAndroid()
+        embedFrames.clear()
+        disarmControl()
+        androidRetryButton.isHidden = true
+        screenshotItem?.isEnabled = false
+        updateAndroidPolling()
+    }
+
+    // MARK: Controller callbacks
+
+    private func androidStatusChanged(_ status: AndroidMirrorController.Status) {
+        androidStatus = status
+        refreshAndroidEmptyHint()
+        guard targets.isAndroidActive else { return }
+        if let line = AndroidStatusText.line(for: status, model: androidModel) { setStatus(line) }
+        updateHealthDot()
+        if case .live(let width, let height) = status {
+            androidRetryButton.isHidden = true
+            showAndroidSize(CGSize(width: width, height: height))
+            controlSwitch.isEnabled = true
+            homeItem?.isEnabled = true
+        } else {
+            androidHasFrame = false
+            previewView.hideAndroid()
+            embedFrames.clear()
+            disarmControl()
+            screenshotItem?.isEnabled = false
+            showAndroidWaiting(status)
+        }
+    }
+
+    private func androidFrame(_ buffer: CVPixelBuffer) {
+        guard targets.isAndroidActive else { return }
+        embedFrames.submit(pixelBuffer: buffer)
+        let previous = previewView.lastFrameSize
+        previewView.showAndroidFrame(buffer)
+        if let size = previewView.lastFrameSize, size != previous { adaptPreviewWindow(window, to: size) }
+        if !androidHasFrame {
+            androidHasFrame = true
+            setEmptyState(hidden: true)
+            screenshotItem?.isEnabled = true
+        }
+    }
+
+    // MARK: UI helpers
+
+    /// Rotation snaps the preview to the new aspect on the first frame of the new size.
+    private func showAndroidSize(_ size: CGSize) {
+        let previous = previewView.lastFrameSize
+        previewView.showAndroid(size: size)
+        if previous != size { adaptPreviewWindow(window, to: size) }
+    }
+
+    private func showAndroidWaiting(_ status: AndroidMirrorController.Status) {
+        let text = AndroidStatusText.emptyState(for: status, model: androidModel)
+        emptyStateTitle.stringValue = text.title
+        emptyStateHint.stringValue = text.hint
+        androidRetryButton.isHidden = status != .lost
+        setEmptyState(hidden: false)
+    }
+
+    /// The adb hint and the USB debugging prompt appear in the empty state only when no iPhone is
+    /// present and no Android phone is mirrored, so iPhone users without adb see nothing new.
+    private func refreshAndroidEmptyHint() {
+        var hint: String?
+        if !targets.isAndroidActive, !iPhonePresent {
+            if androidStatus == .adbMissing {
+                hint = AndroidStatusText.adbMissing
+            } else if androidDevices.contains(where: { $0.state == .unauthorized }) {
+                hint = AndroidStatusText.unauthorized
+            }
+        }
+        emptyStateAndroidHint.stringValue = hint ?? ""
+        emptyStateAndroidHint.isHidden = hint == nil
+    }
+
+    /// The phone switch is shown only with more than one target; Back only while Android is active.
+    private func refreshTargetUI() {
+        let available = targets.available
+        let titles = available.map { target -> String in
+            guard case .android(let serial, let model) = target else { return "iPhone" }
+            let shared = available.filter { if case .android(_, model) = $0 { return true } else { return false } }.count > 1
+            return shared ? "\(model) (\(serial))" : model
+        }
+        targetPopup.removeAllItems()
+        targetPopup.addItems(withTitles: titles)
+        let submenu = targetMenuItem.submenu ?? NSMenu(title: "Phone")
+        submenu.removeAllItems()
+        for (index, title) in titles.enumerated() {
+            let item = submenu.addItem(withTitle: title, action: #selector(targetMenuPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = available[index] == targets.active ? .on : .off
+        }
+        targetMenuItem.submenu = submenu
+        if let active = targets.active, let index = available.firstIndex(of: active) {
+            targetPopup.selectItem(at: index)
+        }
+        targetPopup.sizeToFit()
+        setToolbarItem(.target, visible: available.count > 1)
+        setToolbarItem(.back, visible: targets.isAndroidActive)
+        updateAndroidPolling()
+    }
+
+    private func setToolbarItem(_ id: NSToolbarItem.Identifier, visible: Bool) {
+        guard let toolbar = window.toolbar else { return }
+        let index = toolbar.items.firstIndex { $0.itemIdentifier == id }
+        if visible, index == nil {
+            let items = toolbar.items
+            let position = id == .target
+                ? (items.firstIndex { $0.itemIdentifier == .screenshot }.map { $0 + 1 } ?? 0)
+                : (items.firstIndex { $0.itemIdentifier == .home } ?? items.count)
+            toolbar.insertItem(withItemIdentifier: id, at: position)
+        } else if !visible, let index {
+            toolbar.removeItem(at: index)
+        }
+    }
+
+    private func updateAndroidSettingsLabels() {
+        if let adb = AndroidMirrorController.defaultResolveAdb() {
+            androidAdbLabel.stringValue = "Mirroring uses adb at \(adb)"
+        } else {
+            androidAdbLabel.stringValue = AndroidStatusText.adbMissing
+        }
+        let version = ScrcpyProtocol.serverVersion
+        androidServerLabel.stringValue = AndroidMirrorController.defaultResolveServer() != nil
+            ? "scrcpy server v\(version)"
+            : "scrcpy server v\(version): \(AndroidStatusText.serverMissing)"
+    }
+
+    // MARK: Input
+
+    /// A preview point in Android video pixels (origin top left), nil outside the picture.
+    private func androidPoint(fromViewPoint p: CGPoint) -> CGPoint? {
+        guard previewView.isShowingAndroid, let size = previewView.lastFrameSize else { return nil }
+        let videoRect = displayedImageRect(in: previewView.bounds, imageSize: size)
+        return mapToDevice(viewPoint: p, videoRect: videoRect, deviceSize: size)
+    }
+
+    private func sendAndroidTyped(_ text: String) {
+        switch AndroidTypedInput.classify(text) {
+        case .key(let key): android.press(key)
+        case .text(let text): android.type(text)
+        case .ignored: break
+        }
+    }
+
+    /// Embed API input for Android: normalized points become video pixels; a scroll is sent as a
+    /// short drag in the finger's direction (dy > 0 is finger up), like the iPhone path.
+    fileprivate func embedAndroidInput(_ input: EmbedInput) -> EmbedInputResult {
+        guard let size = previewView.lastFrameSize else { return .geometryNotReady }
+        func pixel(_ x: Double, _ y: Double) -> CGPoint {
+            CGPoint(x: min(max(x, 0), 1) * size.width, y: min(max(y, 0), 1) * size.height)
+        }
+        switch input {
+        case .tap(let x, let y):
+            android.tap(at: pixel(x, y))
+        case .drag(let points, _, _):
+            let path = downsample(points.map { pixel($0.x, $0.y) }, max: 360)
+            guard path.count >= 2 else { return .geometryNotReady }
+            android.drag(path: path)
+        case .scroll(let x, let y, let dx, let dy):
+            let start = pixel(x, y)
+            let end = pixel(x + dx, y - dy)
+            guard start != end else { return .ok }
+            android.drag(path: [start, end])
+        case .text(let text):
+            sendAndroidTyped(text)
+        case .home:
+            android.press(.home)
+        }
+        return .ok
+    }
+
+    // MARK: Actions
+
+    @objc fileprivate func pressBack() {
+        guard targets.isAndroidActive, androidLive else { return }
+        android.press(.back)
+    }
+
+    @objc fileprivate func retryAndroid() {
+        guard let serial = androidSerial else { return }
+        android.activate(serial: serial)
+    }
+
+    @objc fileprivate func targetPicked(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard targets.available.indices.contains(index) else { return }
+        targets.select(targets.available[index])
+    }
+
+    @objc fileprivate func targetMenuPicked(_ sender: NSMenuItem) {
+        guard targets.available.indices.contains(sender.tag) else { return }
+        targets.select(targets.available[sender.tag])
     }
 }
 

@@ -22,6 +22,17 @@ fi
 
 CONFIG="${1:-debug}"   # debug | release
 
+# Dev runs mirror Android with the pinned scrcpy server from the tree (the app checks
+# IMIRROR_SCRCPY_SERVER first). `open` does not pass the shell environment, hence --env.
+SCRCPY_SERVER="${IMIRROR_SCRCPY_SERVER:-$ROOT/tools/scrcpy-server/scrcpy-server-v5.1}"
+OPEN_ENV=()
+if [[ -f "$SCRCPY_SERVER" ]]; then
+    export IMIRROR_SCRCPY_SERVER="$SCRCPY_SERVER"
+    OPEN_ENV=(--env "IMIRROR_SCRCPY_SERVER=$SCRCPY_SERVER")
+else
+    echo "    NOTE: no scrcpy server at $SCRCPY_SERVER (run scripts/fetch-scrcpy-server.sh to mirror Android)"
+fi
+
 echo "==> swift build ($CONFIG)"
 swift build -c "$CONFIG"
 
@@ -56,5 +67,5 @@ echo "==> ad-hoc signing (local dev)"
 codesign --force --sign - --timestamp=none "$APP"
 
 echo "==> launching"
-if [[ "${IMIRROR_NO_LAUNCH:-0}" != 1 ]]; then open "$APP"; fi
+if [[ "${IMIRROR_NO_LAUNCH:-0}" != 1 ]]; then open ${OPEN_ENV[@]+"${OPEN_ENV[@]}"} "$APP"; fi
 echo "    (logs: Console.app, filter 'iMirror'; or: log stream --predicate 'eventMessage CONTAINS \"iMirror\"')"
