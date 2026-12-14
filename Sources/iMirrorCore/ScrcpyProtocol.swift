@@ -142,3 +142,149 @@ public struct ScrcpyStreamParser {
         return true
     }
 }
+
+// MARK: - Control message encoder
+
+/// Android `KeyEvent.ACTION_*` values for the keycode and back-or-screen-on messages.
+public enum KeyAction: UInt8, Equatable {
+    case down = 0
+    case up = 1
+}
+
+/// Android `MotionEvent.ACTION_*` values (cancel is not used by iMirror).
+public enum TouchAction: UInt8, Equatable {
+    case down = 0
+    case up = 1
+    case move = 2
+}
+
+/// Android `KeyEvent.KEYCODE_*` values.
+public enum AndroidKey: Int32, Equatable {
+    case home = 3
+    case back = 4
+    case dpadUp = 19
+    case dpadDown = 20
+    case dpadLeft = 21
+    case dpadRight = 22
+    case tab = 61
+    case enter = 66
+    case del = 67
+    case escape = 111
+    case wakeup = 224
+}
+
+/// Client-to-server control messages. All integers are big-endian.
+public enum ScrcpyControlMessage: Equatable {
+    case keycode(action: KeyAction, key: AndroidKey, repeat: Int32, metaState: Int32)
+    case text(String)
+    /// `pressure` is in 0...1. `width` and `height` must equal the current video size or the server drops the event.
+    case touch(action: TouchAction, pointerId: Int64, x: Int32, y: Int32, width: UInt16, height: UInt16,
+               pressure: Float, actionButton: Int32, buttons: Int32)
+    /// `hScroll` and `vScroll` are in -16...16, positive vScroll is wheel-up.
+    case scroll(x: Int32, y: Int32, width: UInt16, height: UInt16, hScroll: Float, vScroll: Float, buttons: Int32)
+    case backOrScreenOn(action: KeyAction)
+    case resetVideo
+
+    /// `SC_POINTER_ID_GENERIC_FINGER`.
+    public static let fingerPointerId: Int64 = -2
+    /// `SC_CONTROL_MSG_INJECT_TEXT_MAX_LENGTH`, in UTF-8 bytes.
+    public static let maxTextBytes = 300
+
+    /// Splits `text` into messages of at most `maxTextBytes` UTF-8 bytes each, cutting only between unicode scalars.
+    public static func textMessages(_ text: String) -> [ScrcpyControlMessage] {
+        var messages: [ScrcpyControlMessage] = []
+        var chunk = String.UnicodeScalarView()
+        var chunkBytes = 0
+        for scalar in text.unicodeScalars {
+            let size = String(scalar).utf8.count
+            if chunkBytes + size > maxTextBytes {
+                messages.append(.text(String(chunk)))
+                chunk = String.UnicodeScalarView()
+                chunkBytes = 0
+            }
+            chunk.append(scalar)
+            chunkBytes += size
+        }
+        if chunkBytes > 0 { messages.append(.text(String(chunk))) }
+        return messages
+    }
+
+    public func encoded() -> Data {
+        var out: [UInt8] = []
+        switch self {
+        case .keycode(let action, let key, let repeatCount, let metaState):
+            out.append(0)
+            out.append(action.rawValue)
+            Self.put(UInt32(bitPattern: key.rawValue), into: &out)
+            Self.put(UInt32(bitPattern: repeatCount), into: &out)
+            Self.put(UInt32(bitPattern: metaState), into: &out)
+        case .text(let string):
+            // Callers are expected to chunk with textMessages; an oversized string is truncated on a scalar boundary.
+            let bytes = Self.truncatedUTF8(string, maxBytes: Self.maxTextBytes)
+            out.append(1)
+            Self.put(UInt32(bytes.count), into: &out)
+            out.append(contentsOf: bytes)
+        case .touch(let action, let pointerId, let x, let y, let width, let height, let pressure, let actionButton, let buttons):
+            out.append(2)
+            out.append(action.rawValue)
+            Self.put(UInt64(bitPattern: pointerId), into: &out)
+            Self.put(UInt32(bitPattern: x), into: &out)
+            Self.put(UInt32(bitPattern: y), into: &out)
+            Self.put(width, into: &out)
+            Self.put(height, into: &out)
+            Self.put(Self.pressureFixedPoint(pressure), into: &out)
+            Self.put(UInt32(bitPattern: actionButton), into: &out)
+            Self.put(UInt32(bitPattern: buttons), into: &out)
+        case .scroll(let x, let y, let width, let height, let hScroll, let vScroll, let buttons):
+            out.append(3)
+            Self.put(UInt32(bitPattern: x), into: &out)
+            Self.put(UInt32(bitPattern: y), into: &out)
+            Self.put(width, into: &out)
+            Self.put(height, into: &out)
+            Self.put(UInt16(bitPattern: Self.scrollFixedPoint(hScroll)), into: &out)
+            Self.put(UInt16(bitPattern: Self.scrollFixedPoint(vScroll)), into: &out)
+            Self.put(UInt32(bitPattern: buttons), into: &out)
+        case .backOrScreenOn(let action):
+            out.append(4)
+            out.append(action.rawValue)
+        case .resetVideo:
+            out.append(17)
+        }
+        return Data(out)
+    }
+
+    private static func put(_ value: UInt16, into out: inout [UInt8]) {
+        out.append(UInt8(value >> 8))
+        out.append(UInt8(value & 0xff))
+    }
+
+    private static func put(_ value: UInt32, into out: inout [UInt8]) {
+        for shift in stride(from: 24, through: 0, by: -8) { out.append(UInt8((value >> UInt32(shift)) & 0xff)) }
+    }
+
+    private static func put(_ value: UInt64, into out: inout [UInt8]) {
+        for shift in stride(from: 56, through: 0, by: -8) { out.append(UInt8((value >> UInt64(shift)) & 0xff)) }
+    }
+
+    /// Unsigned 16-bit fixed point, `int(f * 65536)` capped at 0xFFFF so 1.0 becomes 0xFFFF. NaN becomes 0.
+    private static func pressureFixedPoint(_ value: Float) -> UInt16 {
+        guard !value.isNaN else { return 0 }
+        return UInt16(min(max(value, 0) * 65536, 65535))
+    }
+
+    /// Signed 16-bit fixed point after dividing by 16 and clamping to -1...1. NaN becomes 0.
+    private static func scrollFixedPoint(_ value: Float) -> Int16 {
+        guard !value.isNaN else { return 0 }
+        let scaled = min(max(value / 16, -1), 1) * 32768
+        return Int16(min(max(scaled, -32768), 32767))
+    }
+
+    private static func truncatedUTF8(_ string: String, maxBytes: Int) -> [UInt8] {
+        let all = Array(string.utf8)
+        guard all.count > maxBytes else { return all }
+        var end = maxBytes
+        // Back up over UTF-8 continuation bytes (10xxxxxx) so the cut lands on a character start.
+        while end > 0 && all[end] & 0xC0 == 0x80 { end -= 1 }
+        return Array(all[..<end])
+    }
+}
