@@ -2564,7 +2564,8 @@ extension AppDelegate {
     }
 
     /// The adb hint and the USB debugging prompt appear in the empty state only when no iPhone is
-    /// present and no Android phone is mirrored, so iPhone users without adb see nothing new.
+    /// present and no Android phone is mirrored. Users with an iPhone connected never see them;
+    /// without an iPhone, a Mac without adb sees the adb hint.
     private func refreshAndroidEmptyHint() {
         var hint: String?
         if !targets.isAndroidActive, !iPhonePresent {
@@ -2685,14 +2686,14 @@ extension AppDelegate {
         case .tap(let x, let y):
             android.tap(at: pixel(x, y))
         case .drag(let points, _, _):
-            let path = downsample(points.map { pixel($0.x, $0.y) }, max: 360)
+            let path = AndroidEmbedPath.densified(downsample(points.map { pixel($0.x, $0.y) }, max: 360))
             guard path.count >= 2 else { return .geometryNotReady }
             android.drag(path: path)
         case .scroll(let x, let y, let dx, let dy):
             let start = pixel(x, y)
             let end = pixel(x + dx, y - dy)
             guard start != end else { return .ok }
-            android.drag(path: [start, end])
+            android.drag(path: AndroidEmbedPath.interpolated(from: start, to: end, count: AndroidEmbedPath.steps))
         case .text(let text):
             sendAndroidTyped(text)
         case .home:

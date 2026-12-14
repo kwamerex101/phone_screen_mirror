@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import CoreMedia
 import CoreMediaIO
 import Foundation
@@ -6,6 +7,27 @@ import Foundation
 // Small pieces the main window uses to show an Android phone: the user-visible status wording, the
 // sample buffer wrapper for `AVSampleBufferDisplayLayer`, and a passive iPhone presence check that
 // keeps working while the iPhone path is stopped.
+
+/// Embed scrolls and short drags arrive as a start and an end point. Replayed as-is they finish in one
+/// paced step (a fling), so they are spread over evenly spaced points first.
+enum AndroidEmbedPath {
+    static let steps = 12
+
+    /// `count` points from `start` to `end`, both included. A count below 2 is treated as 2.
+    static func interpolated(from start: CGPoint, to end: CGPoint, count: Int) -> [CGPoint] {
+        let n = max(count, 2)
+        return (0..<n).map { i in
+            let t = CGFloat(i) / CGFloat(n - 1)
+            return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+        }
+    }
+
+    /// A two-point path becomes `count` interpolated points; any other path is returned unchanged.
+    static func densified(_ path: [CGPoint], count: Int = steps) -> [CGPoint] {
+        guard path.count == 2, count > 2 else { return path }
+        return interpolated(from: path[0], to: path[1], count: count)
+    }
+}
 
 enum AndroidStatusText {
     static let adbMissing = "Install adb to mirror Android: brew install --cask android-platform-tools"
