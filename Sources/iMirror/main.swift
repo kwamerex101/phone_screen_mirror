@@ -500,7 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private let iPhoneProbe = IPhoneCapturePresence()
     private var iPhoneSuspended = false
     private var iPhonePresent = false
-    private var iPhoneLatch = IPhonePresenceLatch()
+    private var iPhoneLatch = IPhonePresenceLatch(startedAt: ProcessInfo.processInfo.systemUptime)
     private var presenceTicks = 0
     private var presenceDiscoveryPending = false
     private var androidStatus = AndroidMirrorController.Status.idle
@@ -1169,7 +1169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// Rearm only after USB discovery has actually observed a detach and a
     /// later attach. A still-present phone that exhausts recovery stays stopped.
     private func handleDevicePresence(_ presence: DevicePresence, reattached: Bool) {
-        recordPresenceEvidence(presence)
+        iPhoneLatch.observe(goIOS: presence)   // latch only; the next presence tick applies it
         guard automationEnabled, health != .connected else { return }
         switch presence {
         case .absent:
@@ -2351,11 +2351,13 @@ extension AppDelegate {
             forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let device = note.object as? AVCaptureDevice,
                   device.deviceType == .external, device.hasMediaType(.muxed) else { return }
-            self.recordPresenceEvidence(.absent)
+            self.iPhoneLatch.observeAbsence()
             self.applyIPhonePresence()
         })
-        // The first tick runs now; the adb poll starts after it, so Android is never chosen unsampled.
+        // The first tick runs now, plus one go-ios discovery when available. Android is not chosen
+        // until the latch has an authoritative sample or its bounded fallback has passed.
         iPhoneProbe.start(interval: AndroidMirrorController.pollInterval) { [weak self] in self?.presenceTick() }
+        sampleGoIOSPresence(atLaunch: true)
         presenceTick()
     }
 
@@ -2366,8 +2368,11 @@ extension AppDelegate {
     private func presenceTick() {
         presenceTicks += 1
         let mjpegMirroring = mirroring && usbCapture?.hasFrame != true
-        iPhoneLatch.observe(evidence: iPhoneProbe.sawIPhone || mjpegMirroring || health == .connected)
-        if iPhoneSuspended { sampleGoIOSPresence() }
+        let camera = iPhoneProbe.check()
+        iPhoneLatch.observe(evidence: camera.sawIPhone || mjpegMirroring || health == .connected,
+                            authoritative: camera.authoritative)
+        iPhoneLatch.fallBackIfDue(now: ProcessInfo.processInfo.systemUptime)
+        if iPhoneSuspended { sampleGoIOSPresence(atLaunch: false) }
         applyIPhonePresence()
         if !androidPollingArmed {
             androidPollingArmed = true
@@ -2377,29 +2382,22 @@ extension AppDelegate {
 
     private func applyIPhonePresence() {
         iPhonePresent = iPhoneLatch.isPresent
-        targets.update(iPhonePresent: iPhonePresent)
+        if iPhoneLatch.isSampled { targets.update(iPhonePresent: iPhonePresent) }
         refreshAndroidEmptyHint()
     }
 
-    private func recordPresenceEvidence(_ presence: DevicePresence) {
-        switch presence {
-        case .absent: iPhoneLatch.observeAbsence()
-        case .present: iPhoneLatch.observe(evidence: true)
-        case .unavailable: break    // a failed discovery proves nothing
-        }
-    }
-
-    /// While the iPhone path is suspended its DevicePresenceMonitor is off, so ask go-ios directly
-    /// (every third tick, about 6 s, like the monitor) whether a USB iPhone is still attached.
-    private func sampleGoIOSPresence() {
-        guard transport.canSelfManage, !presenceDiscoveryPending, presenceTicks % 3 == 0 else { return }
+    /// Asks go-ios whether a USB iPhone is attached: once at launch, and while the iPhone path is
+    /// suspended (its DevicePresenceMonitor is off) every third tick, about 6 s, like the monitor.
+    private func sampleGoIOSPresence(atLaunch: Bool) {
+        guard transport.canSelfManage, !presenceDiscoveryPending,
+              atLaunch || presenceTicks % 3 == 0 else { return }
         presenceDiscoveryPending = true
         transport.discoverDevicePresence { [weak self] presence in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.presenceDiscoveryPending = false
-                guard self.iPhoneSuspended else { return }
-                self.recordPresenceEvidence(presence)
+                guard atLaunch || self.iPhoneSuspended else { return }
+                self.iPhoneLatch.observe(goIOS: presence)
                 self.applyIPhonePresence()
             }
         }

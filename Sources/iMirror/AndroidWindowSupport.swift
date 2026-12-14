@@ -80,9 +80,12 @@ final class IPhoneCapturePresence {
         discovery = nil
     }
 
-    /// False without camera permission: the device list is not visible then.
-    var sawIPhone: Bool {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return false }
+    /// `sawIPhone` is false without camera permission (the device list is not visible then).
+    /// `authoritative` is true only when a false result means something: camera authorized and the
+    /// discovery session created on an earlier call (CMIO publishes devices asynchronously).
+    func check() -> (sawIPhone: Bool, authoritative: Bool) {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return (false, false) }
+        let warm = discovery != nil
         if discovery == nil {
             // Same process-wide opt-in USBVideoCapture sets; CMIO then publishes iOS screens.
             var address = CMIOObjectPropertyAddress(
@@ -92,10 +95,10 @@ final class IPhoneCapturePresence {
             var allow: UInt32 = 1
             let code = CMIOObjectSetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &address,
                                                 0, nil, UInt32(MemoryLayout<UInt32>.size), &allow)
-            guard code == 0 else { return false }
+            guard code == 0 else { return (false, false) }
             discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .muxed,
                                                          position: .unspecified)
         }
-        return discovery?.devices.isEmpty == false
+        return (discovery?.devices.isEmpty == false, warm)
     }
 }
