@@ -112,6 +112,7 @@ final class AndroidMirrorControllerTests: XCTestCase {
     private var sessions: [FakeSession] = []
     private var decoders: [FakeDecoder] = []
     private var adbPath: String? = "/usr/bin/adb"
+    private var serverPath: String? = "/srv/scrcpy-server.jar"
     private var controller: AndroidMirrorController!
     private let recordLock = NSLock()
     private var statuses: [AndroidMirrorController.Status] = []
@@ -129,13 +130,15 @@ final class AndroidMirrorControllerTests: XCTestCase {
         sessions = []
         decoders = []
         adbPath = "/usr/bin/adb"
+        serverPath = "/srv/scrcpy-server.jar"
         statuses = []
         deviceLists = []
         frames = []
         controller = AndroidMirrorController(
             resolveAdb: { [unowned self] in adbPath },
             makeRunner: { [unowned self] _ in runner },
-            makeSession: { [unowned self] _, serial in
+            resolveServer: { [unowned self] in serverPath },
+            makeSession: { [unowned self] _, serial, _ in
                 let session = FakeSession(serial: serial)
                 recordLock.lock(); sessions.append(session); recordLock.unlock()
                 return session
@@ -218,6 +221,52 @@ final class AndroidMirrorControllerTests: XCTestCase {
         settle()
         XCTAssertEqual(statuses, [.adbMissing])
         XCTAssertTrue(runner.calls.isEmpty)
+    }
+
+    // MARK: Server path
+
+    private func resolve(env: [String: String] = [:], resources: String? = "/App/Contents/Resources",
+                         existing: Set<String>) -> String? {
+        AndroidMirrorController.resolveServerPath(env: env, bundleResourcesPath: resources, cwd: "/repo",
+                                                  fileExists: { existing.contains($0) })
+    }
+
+    func testServerPathPrefersEnvOverride() {
+        let all: Set = ["/x/server", "/App/Contents/Resources/tools/scrcpy-server.jar",
+                        "/repo/tools/scrcpy-server/scrcpy-server-v5.1"]
+        XCTAssertEqual(resolve(env: ["IMIRROR_SCRCPY_SERVER": "/x/server"], existing: all), "/x/server")
+    }
+
+    func testServerPathIgnoresMissingEnvOverride() {
+        let all: Set = ["/App/Contents/Resources/tools/scrcpy-server.jar"]
+        XCTAssertEqual(resolve(env: ["IMIRROR_SCRCPY_SERVER": "/gone"], existing: all),
+                       "/App/Contents/Resources/tools/scrcpy-server.jar")
+    }
+
+    func testServerPathUsesBundleThenDevTree() {
+        let bundled = "/App/Contents/Resources/tools/scrcpy-server.jar"
+        let dev = "/repo/tools/scrcpy-server/scrcpy-server-v\(ScrcpyProtocol.serverVersion)"
+        XCTAssertEqual(resolve(existing: [bundled, dev]), bundled)
+        XCTAssertEqual(resolve(existing: [dev]), dev)
+        XCTAssertEqual(resolve(resources: nil, existing: [bundled, dev]), dev)
+    }
+
+    func testServerPathMissing() {
+        XCTAssertNil(resolve(existing: []))
+        XCTAssertNil(resolve(env: ["IMIRROR_SCRCPY_SERVER": ""], resources: nil, existing: []))
+    }
+
+    func testServerMissingDoesNotStartSessionOrRetry() {
+        serverPath = nil
+        pollAndActivate()
+        XCTAssertEqual(lastStatus, .serverMissing)
+        XCTAssertTrue(sessions.isEmpty)
+        XCTAssertEqual(scheduler.delays.filter { $0 != AndroidMirrorController.pollInterval }, [])
+        // Once the file appears the next poll starts the session.
+        serverPath = "/srv/scrcpy-server.jar"
+        fireNextPoll()
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(lastStatus, .connecting)
     }
 
     func testResolveAdbRefusesRemoteServer() {

@@ -45,6 +45,8 @@ extension H264Decoder: AndroidVideoDecoding {}
 final class AndroidMirrorController {
     enum Status: Equatable {
         case adbMissing
+        /// No scrcpy server file was found; no session is started and nothing is retried.
+        case serverMissing
         case idle
         case unauthorized
         case connecting
@@ -72,7 +74,8 @@ final class AndroidMirrorController {
 
     private let resolveAdb: () -> String?
     private let makeRunner: (String) -> AdbCommandRunning
-    private let makeSession: (_ adbPath: String, _ serial: String) -> AndroidSessionControlling
+    private let resolveServer: () -> String?
+    private let makeSession: (_ adbPath: String, _ serial: String, _ serverPath: String) -> AndroidSessionControlling
     private let makeDecoder: () -> AndroidVideoDecoding
     private let scheduler: SessionScheduler
     private let queue: DispatchQueue
@@ -119,7 +122,8 @@ final class AndroidMirrorController {
 
     init(resolveAdb: @escaping () -> String? = AndroidMirrorController.defaultResolveAdb,
          makeRunner: @escaping (String) -> AdbCommandRunning = { ProcessAdbRunner(adbPath: $0) },
-         makeSession: @escaping (String, String) -> AndroidSessionControlling = AndroidMirrorController.defaultSession,
+         resolveServer: @escaping () -> String? = AndroidMirrorController.defaultResolveServer,
+         makeSession: @escaping (String, String, String) -> AndroidSessionControlling = AndroidMirrorController.defaultSession,
          makeDecoder: @escaping () -> AndroidVideoDecoding = { H264Decoder() },
          scheduler: SessionScheduler = DispatchSessionScheduler(),
          queue: DispatchQueue = DispatchQueue(label: "imirror.android.controller", qos: .userInitiated),
@@ -127,6 +131,7 @@ final class AndroidMirrorController {
          callbackQueue: DispatchQueue = .main) {
         self.resolveAdb = resolveAdb
         self.makeRunner = makeRunner
+        self.resolveServer = resolveServer
         self.makeSession = makeSession
         self.makeDecoder = makeDecoder
         self.scheduler = scheduler
@@ -150,12 +155,28 @@ final class AndroidMirrorController {
                    home: NSHomeDirectory())
     }
 
-    static func defaultSession(adbPath: String, serial: String) -> AndroidSessionControlling {
-        let server = Bundle.main.path(forResource: "scrcpy-server-v\(ScrcpyProtocol.serverVersion)", ofType: nil)
-            ?? "scrcpy-server-v\(ScrcpyProtocol.serverVersion)"
-        return AndroidMirrorSession(adbPath: adbPath, serial: serial, serverPath: server,
-                                    runner: ProcessAdbRunner(adbPath: adbPath),
-                                    connect: LoopbackSocketConnection.connectToLoopback)
+    /// The scrcpy server jar: `IMIRROR_SCRCPY_SERVER` (if the file exists), then the app bundle's
+    /// `tools/scrcpy-server.jar`, then the dev tree's `tools/scrcpy-server/scrcpy-server-v<version>`.
+    static func resolveServerPath(env: [String: String], bundleResourcesPath: String?, cwd: String,
+                                  fileExists: (String) -> Bool) -> String? {
+        var candidates: [String] = []
+        if let override = env["IMIRROR_SCRCPY_SERVER"], !override.isEmpty { candidates.append(override) }
+        if let resources = bundleResourcesPath { candidates.append(resources + "/tools/scrcpy-server.jar") }
+        candidates.append(cwd + "/tools/scrcpy-server/scrcpy-server-v\(ScrcpyProtocol.serverVersion)")
+        return candidates.first(where: fileExists)
+    }
+
+    static func defaultResolveServer() -> String? {
+        resolveServerPath(env: ProcessInfo.processInfo.environment,
+                          bundleResourcesPath: Bundle.main.resourcePath,
+                          cwd: FileManager.default.currentDirectoryPath,
+                          fileExists: { FileManager.default.fileExists(atPath: $0) })
+    }
+
+    static func defaultSession(adbPath: String, serial: String, serverPath: String) -> AndroidSessionControlling {
+        AndroidMirrorSession(adbPath: adbPath, serial: serial, serverPath: serverPath,
+                             runner: ProcessAdbRunner(adbPath: adbPath),
+                             connect: LoopbackSocketConnection.connectToLoopback)
     }
 
     // MARK: Public API
@@ -369,7 +390,13 @@ final class AndroidMirrorController {
                 exhausted = false
                 retryIndex = 0
             }
-            if session == nil, !recoveryPending, !exhausted { startSession(serial: serial) }
+            if session == nil, !recoveryPending, !exhausted {
+                guard let server = resolveServer() else {
+                    setStatus(.serverMissing)
+                    return
+                }
+                startSession(serial: serial, serverPath: server)
+            }
         case .unauthorized?:
             markGone()
             setStatus(.unauthorized)
@@ -401,7 +428,7 @@ final class AndroidMirrorController {
         setStatus(adbMissing ? .adbMissing : .idle)
     }
 
-    private func startSession(serial: String) {
+    private func startSession(serial: String, serverPath: String) {
         guard let adb = adbPath else { return }
         teardownSession(clearFrame: false, waiting: nil)
         let gen = sessionGen
@@ -412,7 +439,7 @@ final class AndroidMirrorController {
         decoder.onFailure = { [weak self] _ in
             self?.queue.async { self?.decoderFailed(gen: gen) }
         }
-        let session = makeSession(adb, serial)
+        let session = makeSession(adb, serial, serverPath)
         session.onEvent = { [weak self] event in
             self?.queue.async { self?.handle(event, gen: gen) }
         }
