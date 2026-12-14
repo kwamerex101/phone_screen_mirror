@@ -31,7 +31,7 @@ async def check(app: Path) -> None:
                 initialized = await session.initialize()
                 tools = await session.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"ios_status", "ios_source", "ios_screenshot", "ios_run_sequence"} <= names
+                assert {"device_status", "ios_status", "ios_source", "ios_screenshot", "ios_run_sequence"} <= names
                 assert initialized.instructions and "inspect the screen" in initialized.instructions
                 print(f"Bundled MCP initialized: {len(names)} tools, agent instructions present.")
     assert snapshot() == before, "MCP startup modified signed bundle resources"

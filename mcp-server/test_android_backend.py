@@ -1,7 +1,9 @@
 """Unit tests for android_backend. No phone, adb or network needed."""
 from __future__ import annotations
 
+import asyncio
 import importlib
+import json
 import pathlib
 import shlex
 import subprocess
@@ -815,3 +817,144 @@ def test_dump_tree_phrase_inside_xml_is_not_a_failure():
     r = ScriptRunner([("cat", xml.encode()), ("uiautomator", b"UI hierarchy dumped\n")])
     assert ab.Adb("/adb", r, "SER1").dump_tree_xml() == xml
     assert sum(1 for c in r.calls if c[4].startswith("uiautomator")) == 1
+
+
+# ---- profile, registration and status ----
+
+SERIAL = "R5CT00000000"
+
+
+@pytest.fixture()
+def amod(monkeypatch):
+    """Fresh imirror_mcp on the android target (no adb is run at import)."""
+    monkeypatch.setenv("IMIRROR_WDA", "http://127.0.0.1:8100")
+    monkeypatch.setenv("IMIRROR_TARGET", "android")
+    sys.modules.pop("imirror_mcp", None)
+    return importlib.import_module("imirror_mcp")
+
+
+def _fresh(monkeypatch, target: str | None):
+    monkeypatch.setenv("IMIRROR_WDA", "http://127.0.0.1:8100")
+    if target is None:
+        monkeypatch.delenv("IMIRROR_TARGET", raising=False)
+    else:
+        monkeypatch.setenv("IMIRROR_TARGET", target)
+    sys.modules.pop("imirror_mcp", None)
+    return importlib.import_module("imirror_mcp")
+
+
+def _tools(m):
+    return {t.name: t for t in asyncio.run(m.mcp.list_tools())}
+
+
+def _fake_android(amod, extra: dict[str, bytes] | None = None):
+    replies = {
+        "getprop": fixture_text("getprop.txt").encode(),
+        "wm size": fixture_text("wm_size.txt").encode(),
+        "dumpsys display": fixture_text("dumpsys_display.txt").encode(),
+    }
+    replies.update(extra or {})
+    amod._adb = ab.Adb("/fake/adb", FakeRunner(replies), serial=SERIAL)
+    return amod._adb
+
+
+def test_target_android_accepted(amod):
+    assert amod._IS_ANDROID is True
+    assert amod._adb is None
+
+
+def test_target_invalid_still_rejected(monkeypatch):
+    with pytest.raises(SystemExit):
+        _fresh(monkeypatch, "windows")
+
+
+def test_android_tool_names(amod):
+    names = set(_tools(amod))
+    assert names == {"device_" + s for s in amod.TOOL_NAMES}
+    assert len(amod.TOOL_NAMES) == 30
+    assert not any(n.startswith(("ios_", "sim_")) for n in names)
+
+
+def test_ios_tool_names_have_aliases(imod):
+    tools = _tools(imod)
+    assert "device_tap" in tools and "ios_tap" in tools
+    assert tools["ios_tap"].description.startswith("Deprecated alias of device_tap. ")
+    assert tools["device_tap"].description == imod.ios_tap.__doc__
+    assert not any(n.startswith("sim_") for n in tools)
+    assert len(tools) == 60
+
+
+def test_sim_tool_names(monkeypatch):
+    m = _fresh(monkeypatch, "simulator")
+    tools = _tools(m)
+    assert {"sim_push", "sim_privacy", "sim_status_bar", "device_tap", "ios_tap"} <= set(tools)
+    assert len(tools) == 63
+
+
+def test_alias_registers_recorded_wrapper(imod):
+    assert hasattr(imod.ios_tap, "__wrapped__")
+
+
+def test_android_status_json(amod):
+    _fake_android(amod)
+    out = json.loads(amod.ios_status())
+    assert out["platform"] == "android"
+    assert out["coordinate_unit"] == "pixels"
+    assert out["serial"] == SERIAL
+    assert out["adb_path"] == "/fake/adb"
+    assert out["ready"] is True
+    assert out["target"] == "android"
+    assert out["device"] and out["android"] and out["sdk"]
+    assert "clipboard_get" not in out["capabilities"]
+    assert "clipboard_set" not in out["capabilities"]
+    assert "tap" in out["capabilities"]
+
+
+def test_ios_status_adds_platform(imod, monkeypatch):
+    monkeypatch.setattr(imod, "_req", lambda *a, **k: (
+        200, {"value": {"ready": True, "os": {"version": "18.0"}, "device": "iPhone"}}))
+    out = json.loads(imod.ios_status())
+    assert out["platform"] == "ios"
+    assert out["coordinate_unit"] == "points"
+    assert out["ios"] == "18.0"
+
+
+def test_android_window_size_portrait(amod):
+    _fake_android(amod)
+    assert json.loads(amod.ios_window_size()) == {"width": 1080.0, "height": 2340.0}
+
+
+def test_android_window_size_landscape(amod):
+    _fake_android(amod, {"dumpsys display": fixture_text("dumpsys_display_landscape.txt").encode()})
+    assert json.loads(amod.ios_window_size()) == {"width": 2340.0, "height": 1080.0}
+
+
+def test_android_error_kind_passthrough(amod):
+    def boom(argv, timeout):
+        raise ab.AndroidError("device offline", kind="unreachable")
+
+    amod._adb = ab.Adb("/fake/adb", boom, serial=SERIAL)
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod.ios_status()
+    assert str(ei.value).endswith("[kind=unreachable]")
+
+
+def test_android_builds_adb_lazily_from_env(amod, monkeypatch):
+    runner = FakeRunner(devices_reply(f"{SERIAL}\tdevice"))
+    monkeypatch.setattr(amod.android_backend, "find_adb", lambda env: "/fake/adb")
+    monkeypatch.setattr(amod.android_backend, "subprocess_runner", runner)
+    monkeypatch.delenv("IMIRROR_ANDROID_SERIAL", raising=False)
+    adb = amod._android()
+    assert adb.serial == SERIAL and adb.adb_path == "/fake/adb"
+    assert amod._android() is adb
+    assert len(runner.calls) == 1
+
+
+def test_android_build_failure_is_tool_error(amod, monkeypatch):
+    monkeypatch.setattr(amod.android_backend, "find_adb", lambda env: "/fake/adb")
+    monkeypatch.setattr(amod.android_backend, "subprocess_runner",
+                        FakeRunner(devices_reply()))
+    with pytest.raises(amod.MCPToolError) as ei:
+        amod._android()
+    assert ei.value.error_kind == "not_found"
+    assert amod._adb is None

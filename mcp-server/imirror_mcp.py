@@ -52,6 +52,7 @@ _previous_bytecode_setting = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
     import wda_bringup
+    import android_backend
 finally:
     sys.dont_write_bytecode = _previous_bytecode_setting
 
@@ -141,9 +142,39 @@ if not _is_loopback_url(WDA):
 # simulator-only sim_* helpers, and the wording of "unreachable"/wedged hints
 # (a simulator has no health dot). See scripts/sim-wda-up.sh.
 TARGET = os.environ.get("IMIRROR_TARGET", "device").strip().lower()
-if TARGET not in ("device", "simulator"):
-    raise SystemExit(f"IMIRROR_TARGET must be 'device' or 'simulator', got {TARGET!r}.")
+if TARGET not in ("device", "simulator", "android"):
+    raise SystemExit(
+        f"IMIRROR_TARGET must be 'device', 'simulator' or 'android', got {TARGET!r}.")
 _IS_SIM = TARGET == "simulator"
+_IS_ANDROID = TARGET == "android"
+
+# The Android backend (adb) is built lazily on the first Android call so that
+# importing this module never runs adb. Tests assign `_adb` directly.
+_adb: "android_backend.Adb | None" = None
+_adb_lock = threading.Lock()
+
+
+def _android() -> "android_backend.Adb":
+    """The cached Adb, built on first use: adb located, env checked, device pinned."""
+    global _adb
+    with _adb_lock:
+        if _adb is None:
+            def build() -> "android_backend.Adb":
+                android_backend.check_adb_env_local(os.environ)
+                adb = android_backend.Adb(android_backend.find_adb(os.environ),
+                                          android_backend.subprocess_runner)
+                adb.select_serial(os.environ.get("IMIRROR_ANDROID_SERIAL") or None)
+                return adb
+            _adb = _android_call(build)
+        return _adb
+
+
+def _android_call(fn):
+    """Run `fn`, converting an AndroidError into an MCPToolError of the same kind."""
+    try:
+        return fn()
+    except android_backend.AndroidError as e:
+        raise MCPToolError(str(e), kind=e.kind) from e
 
 
 def _unreachable_hint() -> str:
@@ -178,14 +209,16 @@ _TIMEOUT_INTERACT = 15
 _TIMEOUT_TREE = 60
 
 mcp = FastMCP("imirror", instructions=(
-    "Start with ios_status to check the configured target. Use ios_source's compact "
-    "text tree and label/name selectors to navigate; use ios_screenshot when the "
+    "Start with device_status to check the configured target. Use device_source's compact "
+    "text tree and label/name selectors to navigate; use device_screenshot when the "
     "hierarchy misses an element or visual appearance matters. Group known actions "
-    "with ios_run_sequence. If the hierarchy does not match the screenshot, inspect "
-    "ios_alert before navigating: a system alert can cover the application. "
-    "Wait for expected UI with ios_wait_for or "
-    "ios_assert_visible instead of fixed sleeps. After a transport failure during an action, its outcome "
-    "may be unknown: inspect the screen before deciding whether to repeat it."
+    "with device_run_sequence. If the hierarchy does not match the screenshot, inspect "
+    "device_alert before navigating: a system alert can cover the application. "
+    "Wait for expected UI with device_wait_for or "
+    "device_assert_visible instead of fixed sleeps. After a transport failure during an action, its outcome "
+    "may be unknown: inspect the screen before deciding whether to repeat it. "
+    "On Android, coordinates are device pixels; on iOS they are points. "
+    "device_status reports coordinate_unit."
 ))
 
 _session: dict[str, str | None] = {"id": None}
@@ -264,9 +297,9 @@ def _recorded(fn):
     No-op when no run is active: it still re-raises, but records nothing —
     behavior is identical to calling the undecorated function.
 
-    Apply this UNDER `@mcp.tool()` (i.e. `@mcp.tool()` on top, `@_recorded`
-    directly above `def`) so FastMCP registers/introspects the real function.
-    `functools.wraps` preserves `__name__`/`__doc__`/signature for that.
+    Keep `@_recorded` directly above `def` so `_register_tools` registers the
+    wrapped function. `functools.wraps` preserves `__name__`/`__doc__`/signature
+    for FastMCP's introspection.
     """
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -558,9 +591,13 @@ def _win_size() -> tuple[float, float]:
     cached = _window_cache["size"]
     if cached and now - _window_cache["t"] < 30:
         return cached
-    j = _session_get("/window/size")
-    v = j.get("value", j)
-    size = (float(v["width"]), float(v["height"]))
+    if _IS_ANDROID:
+        w, h = _android_call(_android().screen_size)
+        size = (float(w), float(h))
+    else:
+        j = _session_get("/window/size")
+        v = j.get("value", j)
+        size = (float(v["width"]), float(v["height"]))
     _window_cache.update(size=size, t=now)
     return size
 
@@ -891,15 +928,33 @@ def _render_source_text(root: dict[str, Any]) -> str:
 
 # ---- Read-only tools -----------------------------------------------------------
 
-@mcp.tool()
 def ios_status() -> str:
     """Check whether WebDriverAgent is up and ready to accept commands.
 
     Returns a short JSON summary (ready flag, iOS version, device name, and this
     MCP server's version). Call this first if other tools fail — a not-ready/
     unreachable result means the iMirror app isn't running or its health dot isn't
-    green yet.
+    green yet. On Android it reports the adb-connected device instead, with
+    coordinate_unit "pixels" and the list of supported capabilities.
     """
+    if _IS_ANDROID:
+        adb = _android()
+        info = _android_call(adb.device_info)
+        return json.dumps({
+            "ready": True,
+            "platform": "android",
+            "android": info.get("android"),
+            "sdk": info.get("sdk"),
+            "device": info.get("model"),
+            "manufacturer": info.get("manufacturer"),
+            "serial": adb.serial,
+            "adb_path": adb.adb_path,
+            "coordinate_unit": "pixels",
+            "capabilities": [n for n in TOOL_NAMES
+                             if n not in ("clipboard_get", "clipboard_set")],
+            "server_version": __version__,
+            "target": TARGET,
+        })
     _, j = _req("GET", "/status")
     v = j.get("value", {})
     return json.dumps({
@@ -907,6 +962,8 @@ def ios_status() -> str:
         "message": v.get("message"),
         "ios": v.get("os", {}).get("version"),
         "device": v.get("device"),
+        "platform": "ios",
+        "coordinate_unit": "points",
         "server_version": __version__,
         "target": TARGET,
         "wda_endpoint": WDA,
@@ -932,7 +989,6 @@ def _alert_request(method: str, route: str, body: dict | None = None) -> tuple[b
     return True, value
 
 
-@mcp.tool()
 def ios_alert(action: str = "get", button_label: str = "") -> str:
     """Inspect a blocking system alert, or explicitly accept/dismiss it.
 
@@ -966,14 +1022,17 @@ def ios_alert(action: str = "get", button_label: str = "") -> str:
     return json.dumps({"present": True, "action": action, "button_label": button_label})
 
 
-@mcp.tool()
 def ios_window_size() -> str:
     """Get the device's logical screen size in points for the CURRENT orientation.
 
     Coordinates for ios_tap / ios_swipe are in these points (origin top-left).
     The width/height swap when the device is in landscape, so call this before
-    computing coordinates if the orientation may have changed.
+    computing coordinates if the orientation may have changed. On Android the
+    size is in device pixels.
     """
+    if _IS_ANDROID:
+        w, h = _win_size()
+        return json.dumps({"width": w, "height": h})
     j = _session_get("/window/size")
     return json.dumps(j.get("value", j))
 
@@ -1042,7 +1101,6 @@ def _screenshot_bytes_simctl() -> bytes:
             pass
 
 
-@mcp.tool()
 def ios_screenshot() -> Image:
     """Capture the iPhone's current screen. Returns a PNG by default. On a
     physical device, IMIRROR_SCREENSHOT_QUALITY=1/2 makes WDA return smaller,
@@ -1089,7 +1147,6 @@ def ios_screenshot() -> Image:
     return Image(data=data, format=fmt)
 
 
-@mcp.tool()
 def ios_source(format: str = "text") -> str:
     """Get the accessibility hierarchy of the current screen.
 
@@ -1172,7 +1229,6 @@ def _idle_fingerprint(root: dict[str, Any]) -> tuple:
     return tuple(fp)
 
 
-@mcp.tool()
 def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
     """Block until the screen's accessibility structure stops changing.
 
@@ -1266,7 +1322,6 @@ def ios_await_idle(timeout_s: float = 5.0, min_stable_ms: int = 600) -> str:
 
 # ---- Control tools -------------------------------------------------------------
 
-@mcp.tool()
 @_recorded
 def ios_tap(x: float, y: float, settle_ms: int = 0) -> str:
     """Tap the screen at a point, in logical points (see ios_window_size).
@@ -1290,7 +1345,6 @@ def ios_tap(x: float, y: float, settle_ms: int = 0) -> str:
     return f"tapped ({x}, {y})"
 
 
-@mcp.tool()
 @_recorded
 def ios_swipe(from_x: float, from_y: float, to_x: float, to_y: float,
               duration_ms: int = 250, settle_ms: int = 0) -> str:
@@ -1315,7 +1369,6 @@ def ios_swipe(from_x: float, from_y: float, to_x: float, to_y: float,
     return f"swiped ({from_x},{from_y}) -> ({to_x},{to_y})"
 
 
-@mcp.tool()
 @_recorded
 def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
                y_pct: float = 50, duration_ms: int = 300, settle_ms: int = 300) -> str:
@@ -1339,7 +1392,6 @@ def ios_scroll(direction: str, distance_pct: float = 40, x_pct: float = 50,
                        "distance_pts": round(dist, 1)})
 
 
-@mcp.tool()
 @_recorded
 def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
                   distance_pct: float = 35, settle_ms: int = 350) -> str:
@@ -1378,7 +1430,6 @@ def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
                         kind=ErrorKind.NOT_FOUND)
 
 
-@mcp.tool()
 @_recorded
 def ios_type(text: str) -> str:
     """Type text into the currently focused field. Tap a text field first.
@@ -1390,7 +1441,6 @@ def ios_type(text: str) -> str:
     return f"typed {len(text)} char(s)"
 
 
-@mcp.tool()
 @_recorded
 def ios_press_button(name: str = "home") -> str:
     """Press a hardware button. name ∈ {home, volumeUp, volumeDown}.
@@ -1418,7 +1468,6 @@ def ios_press_button(name: str = "home") -> str:
     return f"pressed {name}"
 
 
-@mcp.tool()
 @_recorded
 def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) -> str:
     """Find an on-screen element by its visible label/name and tap it.
@@ -1452,7 +1501,6 @@ def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) ->
         time.sleep(retry_delay_s)
 
 
-@mcp.tool()
 @_recorded
 def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
     """Wait until an element with the given visible label/name/value appears.
@@ -1503,7 +1551,6 @@ def _wait_for_timeout_snapshot() -> str:
         return f"(could not read current screen: {e})"
 
 
-@mcp.tool()
 def ios_orientation(set_to: str = "") -> str:
     """Get the device orientation, or set it.
 
@@ -1526,7 +1573,6 @@ def ios_orientation(set_to: str = "") -> str:
     return json.dumps({"orientation": j.get("value")})
 
 
-@mcp.tool()
 def ios_launch_app(bundle_id: str) -> str:
     """Launch (or foreground) an app by bundle id, e.g. com.apple.Preferences."""
     _session_post("/wda/apps/launch", {"bundleId": bundle_id})
@@ -1534,7 +1580,6 @@ def ios_launch_app(bundle_id: str) -> str:
     return f"launched {bundle_id}"
 
 
-@mcp.tool()
 def ios_terminate_app(bundle_id: str) -> str:
     """Terminate a running app by bundle id."""
     _session_post("/wda/apps/terminate", {"bundleId": bundle_id})
@@ -1542,7 +1587,6 @@ def ios_terminate_app(bundle_id: str) -> str:
     return f"terminated {bundle_id}"
 
 
-@mcp.tool()
 def ios_activate_app(bundle_id: str) -> str:
     """Bring an already-running app to the foreground by bundle id."""
     _session_post("/wda/apps/activate", {"bundleId": bundle_id})
@@ -1550,7 +1594,6 @@ def ios_activate_app(bundle_id: str) -> str:
     return f"activated {bundle_id}"
 
 
-@mcp.tool()
 def ios_app_state(bundle_id: str) -> str:
     """Report an app's running state as JSON: not-installed / not-running /
     background / foreground (WDA numeric code included)."""
@@ -1563,7 +1606,6 @@ def ios_app_state(bundle_id: str) -> str:
     return json.dumps({"bundleId": bundle_id, "state": state, "code": code})
 
 
-@mcp.tool()
 def ios_open_url(url: str) -> str:
     """Open a URL or deep link (https://… or myapp://…) on the device."""
     _session_post("/url", {"url": url})
@@ -1589,7 +1631,6 @@ def _simctl_pbcopy(text: str) -> None:
         raise RuntimeError(f"simctl pbcopy failed: {stderr or r.returncode}")
 
 
-@mcp.tool()
 def ios_clipboard_set(text: str) -> str:
     """Set the device clipboard to `text`.
 
@@ -1616,7 +1657,6 @@ def ios_clipboard_set(text: str) -> str:
     return f"set clipboard ({len(text)} chars)"
 
 
-@mcp.tool()
 def ios_clipboard_get() -> str:
     """Read the device clipboard (plaintext).
 
@@ -1664,7 +1704,6 @@ def _ios_bin() -> str:
     return "ios"
 
 
-@mcp.tool()
 def ios_install_app(path: str) -> str:
     """Install an app on the current target (see IMIRROR_TARGET).
 
@@ -1856,7 +1895,6 @@ def _stop_sim_recording() -> tuple[str | None, str]:
 atexit.register(_stop_sim_recording)
 
 
-@mcp.tool()
 def sim_push(bundle_id: str, payload_json: str) -> str:
     """(Simulator only) Deliver a push notification to `bundle_id`.
 
@@ -1883,7 +1921,6 @@ def sim_push(bundle_id: str, payload_json: str) -> str:
     return f"pushed to {bundle_id}"
 
 
-@mcp.tool()
 def sim_privacy(action: str, service: str, bundle_id: str = "") -> str:
     """(Simulator only) Grant, revoke, or reset a privacy permission without
     tapping the system consent dialog.
@@ -1903,7 +1940,6 @@ def sim_privacy(action: str, service: str, bundle_id: str = "") -> str:
     return f"{action} {service}" + (f" for {bundle_id}" if bundle_id else "")
 
 
-@mcp.tool()
 def sim_status_bar(time: str = "9:41", clear: bool = False) -> str:
     """(Simulator only) Override the status bar for clean screenshots — full
     signal/wifi bars, 100% battery, and a fixed `time` (default 9:41).
@@ -1924,7 +1960,6 @@ def sim_status_bar(time: str = "9:41", clear: bool = False) -> str:
 
 # ---- Test-run recording & report -----------------------------------------------
 
-@mcp.tool()
 def ios_start_run(label: str = "test") -> str:
     """Begin recording a test run so a report can be generated at the end.
 
@@ -1974,7 +2009,6 @@ def ios_start_run(label: str = "test") -> str:
     return f"{warn}recording run '{label}' -> {run_dir}"
 
 
-@mcp.tool()
 def ios_run_note(text: str, status: str = "info") -> str:
     """Add a checkpoint/annotation to the active run's timeline.
 
@@ -1992,7 +2026,6 @@ def ios_run_note(text: str, status: str = "info") -> str:
     return f"noted ({status}): {text}"
 
 
-@mcp.tool()
 def ios_run_section(title: str) -> str:
     """Start a named section in the active run (e.g. a test area or scenario).
 
@@ -2009,7 +2042,6 @@ def ios_run_section(title: str) -> str:
     return f"section: {title}"
 
 
-@mcp.tool()
 def ios_finish_run(video: str = "gif") -> str:
     """Finish the active run and write an HTML report.
 
@@ -2057,7 +2089,6 @@ def ios_finish_run(video: str = "gif") -> str:
     return path
 
 
-@mcp.tool()
 @_recorded
 def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
     """Assert an element with the given visible label/name/value is present.
@@ -2088,7 +2119,6 @@ def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
         time.sleep(0.5)
 
 
-@mcp.tool()
 @_recorded
 def ios_assert_not_visible(text: str, timeout_s: float = 3.0) -> str:
     """Assert an element with the given text is ABSENT (waits until it's gone).
@@ -2218,7 +2248,6 @@ def _validate_seq_step(i: int, step: Any) -> None:
                             kind=ErrorKind.VALIDATION)
 
 
-@mcp.tool()
 @_recorded
 def ios_run_sequence(steps: list[dict]) -> str:
     """Run a batch of interaction steps in one call, stopping at the first failure.
@@ -2668,6 +2697,43 @@ _REPORT_CSS = """
 """
 
 
+# Cross-platform tool suffixes. Each is implemented by the `ios_<suffix>`
+# function below and registered as `device_<suffix>` (plus a deprecated
+# `ios_<suffix>` alias on the iOS targets).
+TOOL_NAMES = [
+    "status", "alert", "window_size", "screenshot", "source", "await_idle",
+    "tap", "swipe", "scroll", "scroll_to", "type", "press_button",
+    "find_and_tap", "wait_for", "orientation", "launch_app", "terminate_app",
+    "activate_app", "app_state", "open_url", "clipboard_set", "clipboard_get",
+    "install_app", "start_run", "run_note", "run_section", "finish_run",
+    "assert_visible", "assert_not_visible", "run_sequence",
+]
+_SIM_TOOL_NAMES = ["sim_push", "sim_privacy", "sim_status_bar"]
+
+
+def _register_tools(server: FastMCP, target: str) -> None:
+    """Register the tool profile for `target` on `server`.
+
+    Every target gets `device_<suffix>`. device and simulator also keep the
+    old `ios_<suffix>` names as deprecated aliases, and simulator adds the
+    sim_* helpers. The Python functions keep their `ios_` names, so
+    `@_recorded` wraps exactly what is registered.
+    """
+    for suffix in TOOL_NAMES:
+        fn = globals()["ios_" + suffix]
+        doc = fn.__doc__ or ""
+        server.add_tool(fn, name="device_" + suffix, description=doc)
+        if target in ("device", "simulator"):
+            server.add_tool(fn, name="ios_" + suffix,
+                            description=f"Deprecated alias of device_{suffix}. " + doc)
+    if target == "simulator":
+        for name in _SIM_TOOL_NAMES:
+            server.add_tool(globals()[name], name=name)
+
+
+_register_tools(mcp, TARGET)
+
+
 def _autowda_bring_up() -> None:
     """Bring WDA up ourselves before serving, when IMIRROR_AUTOWDA is set.
 
@@ -2687,7 +2753,7 @@ def _autowda_bring_up() -> None:
     never spawns anything and the loopback guard above still runs first.
     """
     global WDA
-    if not os.environ.get("IMIRROR_AUTOWDA") or _IS_SIM:
+    if not os.environ.get("IMIRROR_AUTOWDA") or _IS_SIM or _IS_ANDROID:
         return
     bringup = wda_bringup.WDABringup(
         _ios_bin(),
