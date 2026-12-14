@@ -117,6 +117,15 @@ final class MirrorTargetWiringTests: XCTestCase {
         XCTAssertEqual(changes, 1)
     }
 
+    func testUnsampledIPhonePresenceBlocksAndroidAutoChoice() {
+        let coordinator = makeCoordinator()
+        coordinator.update(androids: [pixel])
+        XCTAssertEqual(calls, [], "no Android auto-choice before the iPhone was sampled once")
+        XCTAssertFalse(coordinator.isAndroidActive)
+        coordinator.update(iPhonePresent: false)   // first sample, same value as the initial one
+        XCTAssertEqual(calls, ["stopIPhone", "startAndroid(R5CW)"])
+    }
+
     func testAndroidStatusWording() {
         XCTAssertEqual(AndroidStatusText.line(for: .adbMissing, model: "A54"),
                        "Install adb to mirror Android: brew install --cask android-platform-tools")

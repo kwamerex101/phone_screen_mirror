@@ -29,6 +29,8 @@ final class MirrorTargetCoordinator {
     private let stopAndroid: () -> Void
 
     private var iPhonePresent = false
+    /// Until iPhone presence has been sampled once, Android is never auto-chosen (no double switch at launch).
+    private var iPhoneSampled = false
     private var androids: [AndroidDevice] = []
     private var iPhoneRunning = true
     private var runningAndroid: String?
@@ -49,7 +51,8 @@ final class MirrorTargetCoordinator {
     }
 
     func update(iPhonePresent present: Bool) {
-        guard present != iPhonePresent else { return }
+        guard present != iPhonePresent || !iPhoneSampled else { return }
+        iPhoneSampled = true
         iPhonePresent = present
         reconcile()
     }
@@ -72,7 +75,9 @@ final class MirrorTargetCoordinator {
     }
 
     private func reconcile() {
-        let choice = chooseTarget(iPhonePresent: iPhonePresent, androids: androids, preferred: preferred)
+        let choice = iPhoneSampled
+            ? chooseTarget(iPhonePresent: iPhonePresent, androids: androids, preferred: preferred)
+            : nil
         let ready = androids.filter { $0.state == .device }.sorted { $0.serial < $1.serial }
         let targets = (iPhonePresent ? [MirrorTarget.iPhone] : [])
             + ready.map { MirrorTarget.android(serial: $0.serial, model: $0.model) }

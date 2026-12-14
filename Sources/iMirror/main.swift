@@ -500,6 +500,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private let iPhoneProbe = IPhoneCapturePresence()
     private var iPhoneSuspended = false
     private var iPhonePresent = false
+    private var iPhoneLatch = IPhonePresenceLatch()
+    private var presenceTicks = 0
+    private var presenceDiscoveryPending = false
     private var androidStatus = AndroidMirrorController.Status.idle
     private var androidDevices: [AndroidDevice] = []
     private var androidSerial: String?
@@ -507,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private var androidHasFrame = false
     private var androidPollingArmed = false
     private var androidPolling = false
-    private var appActivityObservers: [NSObjectProtocol] = []
+    private var notificationObservers: [NSObjectProtocol] = []
     private let targetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let targetMenuItem = NSMenuItem(title: "Phone", action: nil, keyEquivalent: "")
     private let emptyStateAndroidHint = NSTextField(wrappingLabelWithString: "")
@@ -1166,6 +1169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// Rearm only after USB discovery has actually observed a detach and a
     /// later attach. A still-present phone that exhausts recovery stays stopped.
     private func handleDevicePresence(_ presence: DevicePresence, reattached: Bool) {
+        recordPresenceEvidence(presence)
         guard automationEnabled, health != .connected else { return }
         switch presence {
         case .absent:
@@ -2339,22 +2343,66 @@ extension AppDelegate {
         targetMenuItem.submenu = NSMenu(title: "Phone")
 
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
-            appActivityObservers.append(NotificationCenter.default.addObserver(
+            notificationObservers.append(NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main) { [weak self] _ in self?.updateAndroidPolling() })
         }
+        // Explicit absence: an iPhone screen capture device went away.
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let device = note.object as? AVCaptureDevice,
+                  device.deviceType == .external, device.hasMediaType(.muxed) else { return }
+            self.recordPresenceEvidence(.absent)
+            self.applyIPhonePresence()
+        })
+        // The first tick runs now; the adb poll starts after it, so Android is never chosen unsampled.
         iPhoneProbe.start(interval: AndroidMirrorController.pollInterval) { [weak self] in self?.presenceTick() }
+        presenceTick()
     }
 
-    /// iPhone presence: the passive capture-device check (works while the iPhone path is suspended)
-    /// or the running iPhone path's own evidence (video frames or a live WDA session).
+    /// iPhone presence (see IPhonePresenceLatch): set by the capture-device check, MJPEG frames or a
+    /// live WDA session; cleared only by a capture device disconnect or a go-ios `.absent`. USB
+    /// mirroring is not used as evidence because the capture-device check already covers it and
+    /// frames can outlive an unplug by a few seconds.
     private func presenceTick() {
-        iPhonePresent = iPhoneProbe.sawIPhone || mirroring || health == .connected
+        presenceTicks += 1
+        let mjpegMirroring = mirroring && usbCapture?.hasFrame != true
+        iPhoneLatch.observe(evidence: iPhoneProbe.sawIPhone || mjpegMirroring || health == .connected)
+        if iPhoneSuspended { sampleGoIOSPresence() }
+        applyIPhonePresence()
         if !androidPollingArmed {
             androidPollingArmed = true
             updateAndroidPolling()
         }
+    }
+
+    private func applyIPhonePresence() {
+        iPhonePresent = iPhoneLatch.isPresent
         targets.update(iPhonePresent: iPhonePresent)
         refreshAndroidEmptyHint()
+    }
+
+    private func recordPresenceEvidence(_ presence: DevicePresence) {
+        switch presence {
+        case .absent: iPhoneLatch.observeAbsence()
+        case .present: iPhoneLatch.observe(evidence: true)
+        case .unavailable: break    // a failed discovery proves nothing
+        }
+    }
+
+    /// While the iPhone path is suspended its DevicePresenceMonitor is off, so ask go-ios directly
+    /// (every third tick, about 6 s, like the monitor) whether a USB iPhone is still attached.
+    private func sampleGoIOSPresence() {
+        guard transport.canSelfManage, !presenceDiscoveryPending, presenceTicks % 3 == 0 else { return }
+        presenceDiscoveryPending = true
+        transport.discoverDevicePresence { [weak self] presence in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.presenceDiscoveryPending = false
+                guard self.iPhoneSuspended else { return }
+                self.recordPresenceEvidence(presence)
+                self.applyIPhonePresence()
+            }
+        }
     }
 
     /// The adb poll runs while the app is in front, while an Android phone is mirrored, and in embed mode.
