@@ -13,6 +13,8 @@
 - Not yet supported on Android: audio, wireless debugging, and live-streamed
   drags (a drag is sent when you release the mouse).
 
+### MCP server and install
+
 - Add an Android row to the MCP install section in Settings. It registers an
   `imirror-android` server and writes `IMIRROR_ADB` into the config when it
   finds adb.

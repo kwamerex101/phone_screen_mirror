@@ -349,7 +349,9 @@ toolbar switch picks which one to mirror.
 you release the mouse).
 
 The app pushes the pinned scrcpy server to the phone, reaches it through an
-`adb forward` bound to 127.0.0.1, and removes both when the session ends. See
+`adb forward` bound to 127.0.0.1, and removes the forward when the session ends.
+scrcpy's own cleanup deletes the pushed server file when it exits (best effort; a
+leftover file is overwritten on the next launch). See
 [SECURITY-AUDIT.md](SECURITY-AUDIT.md) for the checksum pin.
 
 ## Packaging / distribution

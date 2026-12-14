@@ -75,9 +75,11 @@ but is not built or shipped.
   `lsof` during the spike, see `Tests/iMirrorCoreTests/Fixtures/scrcpy/README.md`).
 - What runs on the phone: only that one jar, via `app_process` as the adb shell
   user, with no root. It is pushed to `/data/local/tmp/scrcpy-server-imirror.jar`
-  and overwritten on each launch; it is not deleted when the session ends (it is
-  inert unless started). iMirror installs no APK and changes no phone settings.
-- Cleanup: the `adb forward` is removed when the session stops or the app quits,
+  and scrcpy's own `cleanup=true` helper deletes it when the server exits (observed
+  on the Galaxy A54 in the spike). That is best effort on the phone: after a hard
+  kill the jar may be left behind, and the next launch overwrites it. iMirror
+  installs no APK and changes no phone settings.
+- Cleanup: iMirror removes the `adb forward` when the session stops or the app quits,
   the server child is terminated, and a stale server from a previous session is
   killed before the next launch.
 - The protocol requires an exact client/server version match, so a bump means
