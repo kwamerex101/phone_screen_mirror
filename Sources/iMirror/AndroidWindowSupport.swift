@@ -26,6 +26,12 @@ enum AndroidStatusText {
         }
     }
 
+    /// The Settings status line for the active Android phone.
+    static func settingsLine(for status: AndroidMirrorController.Status, model: String) -> String {
+        if case .live = status { return "Mirroring \(model) over USB" }
+        return line(for: status, model: model) ?? "Connecting to \(model)…"
+    }
+
     /// Empty-state title and hint while the Android phone shows no picture.
     static func emptyState(for status: AndroidMirrorController.Status, model: String) -> (title: String, hint: String) {
         switch status {

@@ -517,6 +517,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private let androidRetryButton = NSButton(title: "Retry", target: nil, action: nil)
     private let androidAdbLabel = NSTextField(wrappingLabelWithString: "")
     private let androidServerLabel = NSTextField(wrappingLabelWithString: "")
+    private weak var settingsStack: NSStackView?
+    private let iPhoneSettingsGroup = NSStackView()
+    private let androidSettingsGroup = NSStackView()
+    private let settingsGroupSeparator = NSBox()
+    private let iPhoneSettingsTitle = NSTextField(labelWithString: "iPhone mode")
+    private let androidSettingsTitle = NSTextField(labelWithString: "Android")
+    private let androidIntroLabel = NSTextField(wrappingLabelWithString: SettingsLayout.androidIntro)
+    private let androidActiveStatusLabel = NSTextField(wrappingLabelWithString: "")
     private var androidLive: Bool {
         if case .live = androidStatus { return true }
         return false
@@ -880,7 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         case .settings:
             let item = NSToolbarItem(itemIdentifier: .settings)
             item.label = "Settings"
-            item.toolTip = "iPhone mode, scroll speed, and agent settings"
+            item.toolTip = "Settings: phone mode, scroll speed and agent tools"
             item.view = settingsButton
             let smenu = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
             smenu.target = self
@@ -1865,15 +1873,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         stack.edgeInsets = NSEdgeInsets(top: pad, left: pad, bottom: pad, right: pad)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let title = NSTextField(labelWithString: "iPhone mode")
-        title.font = .systemFont(ofSize: 20, weight: .semibold)
-        stack.addArrangedSubview(title)
+        let iPhoneGroup = iPhoneSettingsGroup, androidGroup = androidSettingsGroup
+        for group in [iPhoneGroup, androidGroup] {
+            group.orientation = .vertical
+            group.alignment = .leading
+            group.spacing = 10
+        }
+        settingsStack = stack
+
+        iPhoneGroup.addArrangedSubview(iPhoneSettingsTitle)
 
         let intro = NSTextField(labelWithString: "Choose how iMirror connects and controls your iPhone.")
         intro.font = .systemFont(ofSize: 12)
         intro.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(intro)
-        stack.addArrangedSubview(modeCards)
+        iPhoneGroup.addArrangedSubview(intro)
+        iPhoneGroup.addArrangedSubview(modeCards)
 
         for label in [previewStatusLabel, iosRunnerLabel, modeRequirementsLabel] {
             label.font = .systemFont(ofSize: 12)
@@ -1888,13 +1902,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         details.orientation = .vertical
         details.alignment = .leading
         details.spacing = 5
-        stack.addArrangedSubview(details)
+        iPhoneGroup.addArrangedSubview(details)
 
         wiredSetupButton.bezelStyle = .rounded
         wiredSetupButton.target = self
         wiredSetupButton.action = #selector(setUpWiredControl)
         wiredSetupButton.toolTip = "Downloads and builds the pinned ipb bridge. Requires internet on first setup."
-        stack.addArrangedSubview(wiredSetupButton)
+        iPhoneGroup.addArrangedSubview(wiredSetupButton)
         updateWiredSetupButton()
         updateRunnerStatusLabel()
 
@@ -1907,37 +1921,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         slider.setAccessibilityLabel("Scroll speed")
         slider.widthAnchor.constraint(equalToConstant: 150).isActive = true
         scrollRow.addArrangedSubview(slider)
-        stack.addArrangedSubview(scrollRow)
+        iPhoneGroup.addArrangedSubview(scrollRow)
 
         // MCP server section — one-click register with Claude Code / Claude Desktop.
         let sep = NSBox(); sep.boxType = .separator
         sep.translatesAutoresizingMaskIntoConstraints = false
         sep.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
-        stack.addArrangedSubview(sep)
+        iPhoneGroup.addArrangedSubview(sep)
 
         let mcpTitle = NSTextField(labelWithString: "MCP server (AI control)")
         mcpTitle.font = .boldSystemFont(ofSize: 12)
-        stack.addArrangedSubview(mcpTitle)
+        iPhoneGroup.addArrangedSubview(mcpTitle)
 
         let mcpCap = NSTextField(wrappingLabelWithString:
             "Register iMirror’s WebDriverAgent tools with Codex, Claude Code, and Claude Desktop. Select WebDriverAgent to use these tools.")
         mcpCap.font = .systemFont(ofSize: 11)
         mcpCap.textColor = .secondaryLabelColor
         mcpCap.preferredMaxLayoutWidth = columnWidth
-        stack.addArrangedSubview(mcpCap)
+        iPhoneGroup.addArrangedSubview(mcpCap)
 
-        for v in deviceMCP.views() { stack.addArrangedSubview(v) }
+        for v in deviceMCP.views() { iPhoneGroup.addArrangedSubview(v) }
         deviceMCP.refresh(updateLabel: true)
 
         // iOS Simulator section — pick a sim, bring up WDA on :8201, install imirror-sim.
         let simSep = NSBox(); simSep.boxType = .separator
         simSep.translatesAutoresizingMaskIntoConstraints = false
         simSep.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
-        stack.addArrangedSubview(simSep)
+        iPhoneGroup.addArrangedSubview(simSep)
 
         let simTitle = NSTextField(labelWithString: "iOS Simulator")
         simTitle.font = .boldSystemFont(ofSize: 12)
-        stack.addArrangedSubview(simTitle)
+        iPhoneGroup.addArrangedSubview(simTitle)
 
         let simCap = NSTextField(wrappingLabelWithString:
             "Boot a Simulator and drive it from an AI agent. Enable starts WebDriverAgent "
@@ -1945,7 +1959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         simCap.font = .systemFont(ofSize: 11)
         simCap.textColor = .secondaryLabelColor
         simCap.preferredMaxLayoutWidth = columnWidth
-        stack.addArrangedSubview(simCap)
+        iPhoneGroup.addArrangedSubview(simCap)
 
         simPicker.target = self
         simPicker.action = #selector(simPicked)
@@ -1954,46 +1968,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         simPicker.translatesAutoresizingMaskIntoConstraints = false
         simPicker.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
         (simPicker.cell as? NSPopUpButtonCell)?.lineBreakMode = .byTruncatingTail
-        stack.addArrangedSubview(simPicker)
+        iPhoneGroup.addArrangedSubview(simPicker)
 
         simEnableButton.bezelStyle = .rounded
         simEnableButton.title = "Enable"
         simEnableButton.target = self
         simEnableButton.action = #selector(toggleSimEnable)
-        stack.addArrangedSubview(simEnableButton)
+        iPhoneGroup.addArrangedSubview(simEnableButton)
 
         simStatusLabel.font = .systemFont(ofSize: 11)
         simStatusLabel.textColor = .secondaryLabelColor
         simStatusLabel.preferredMaxLayoutWidth = columnWidth
         simStatusLabel.maximumNumberOfLines = 0
-        stack.addArrangedSubview(simStatusLabel)
+        iPhoneGroup.addArrangedSubview(simStatusLabel)
 
-        for v in simMCP.views() { stack.addArrangedSubview(v) }
+        for v in simMCP.views() { iPhoneGroup.addArrangedSubview(v) }
 
         simController.onState = { [weak self] state in self?.renderSimState(state) }
         refreshSimulators()
         simMCP.refresh(updateLabel: true)
 
-        // Android section — install imirror-android (drives a device over adb).
-        let androidSep = NSBox(); androidSep.boxType = .separator
-        androidSep.translatesAutoresizingMaskIntoConstraints = false
-        androidSep.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
-        stack.addArrangedSubview(androidSep)
-
-        let androidTitle = NSTextField(labelWithString: "Android")
-        androidTitle.font = .boldSystemFont(ofSize: 12)
-        stack.addArrangedSubview(androidTitle)
-
+        // Android group: active phone status, adb and scrcpy server, then the imirror-android MCP install.
+        androidGroup.addArrangedSubview(androidSettingsTitle)
+        for label in [androidIntroLabel, androidActiveStatusLabel] {
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = .secondaryLabelColor
+            label.preferredMaxLayoutWidth = columnWidth
+            androidGroup.addArrangedSubview(label)
+        }
         for label in [androidAdbLabel, androidServerLabel] {
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
             label.preferredMaxLayoutWidth = columnWidth
-            stack.addArrangedSubview(label)
+            androidGroup.addArrangedSubview(label)
         }
         updateAndroidSettingsLabels()
 
-        for v in androidMCP.views() { stack.addArrangedSubview(v) }
+        for v in androidMCP.views() { androidGroup.addArrangedSubview(v) }
         androidMCP.refresh(updateLabel: true)
+
+        // The two groups are ordered by the active target (applySettingsLayout); one separator between them.
+        settingsGroupSeparator.boxType = .separator
+        settingsGroupSeparator.translatesAutoresizingMaskIntoConstraints = false
+        settingsGroupSeparator.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
+        for view in [iPhoneGroup, settingsGroupSeparator, androidGroup] { stack.addArrangedSubview(view) }
+        applySettingsLayout()
 
         // Version footer.
         let verSep = NSBox(); verSep.boxType = .separator
@@ -2060,7 +2079,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     /// WDA connection is proof it's installed and running; otherwise fall back to
     /// the last install outcome, or a prompt to turn Automation on.
     private func updateRunnerStatusLabel() {
-        previewStatusLabel.stringValue = hasVideoFrame ? (usbCapture?.hasFrame == true
+        previewStatusLabel.stringValue = targets.isAndroidActive ? SettingsLayout.iPhoneInactivePreview
+            : hasVideoFrame ? (usbCapture?.hasFrame == true
             ? "Preview: live over USB" : "Preview: live via WebDriverAgent") : "Preview: waiting for video"
         if controlMode == .wired {
             switch wiredState {
@@ -2493,6 +2513,7 @@ extension AppDelegate {
 
     private func androidStatusChanged(_ status: AndroidMirrorController.Status) {
         androidStatus = status
+        updateAndroidSettingsLabels()
         refreshAndroidEmptyHint()
         guard targets.isAndroidActive else { return }
         if let line = AndroidStatusText.line(for: status, model: androidModel) { setStatus(line) }
@@ -2580,6 +2601,7 @@ extension AppDelegate {
             targetPopup.selectItem(at: index)
         }
         targetPopup.sizeToFit()
+        applySettingsLayout()
         setToolbarItem(.target, visible: available.count > 1)
         setToolbarItem(.back, visible: targets.isAndroidActive)
         updateAndroidPolling()
@@ -2599,7 +2621,30 @@ extension AppDelegate {
         }
     }
 
+    /// Puts the active phone's Settings group first with the large title. With the iPhone or nothing
+    /// active this is the original layout. Moves the built views; safe while the popover is open.
+    private func applySettingsLayout() {
+        let layout = SettingsLayout(androidActive: targets.isAndroidActive)
+        for (field, group) in [(iPhoneSettingsTitle, SettingsLayout.Group.iPhone), (androidSettingsTitle, .android)] {
+            let heading = layout.heading(group)
+            field.stringValue = heading.text
+            field.font = heading.isTitle ? .systemFont(ofSize: 20, weight: .semibold) : .boldSystemFont(ofSize: 12)
+        }
+        androidIntroLabel.isHidden = !layout.showsAndroidIntro
+        updateAndroidSettingsLabels()
+        updateRunnerStatusLabel()
+        guard let stack = settingsStack else { return }
+        let groups = layout.order.map { $0 == .iPhone ? iPhoneSettingsGroup : androidSettingsGroup }
+        guard stack.arrangedSubviews.firstIndex(of: groups[0]) != 0 else { return }
+        for view in [groups[0], settingsGroupSeparator, groups[1]] { stack.removeArrangedSubview(view) }
+        for (index, view) in [groups[0], settingsGroupSeparator, groups[1]].enumerated() {
+            stack.insertArrangedSubview(view, at: index)
+        }
+    }
+
     private func updateAndroidSettingsLabels() {
+        androidActiveStatusLabel.isHidden = !targets.isAndroidActive
+        androidActiveStatusLabel.stringValue = AndroidStatusText.settingsLine(for: androidStatus, model: androidModel)
         if let adb = AndroidMirrorController.defaultResolveAdb() {
             androidAdbLabel.stringValue = "Mirroring uses adb at \(adb)"
         } else {
