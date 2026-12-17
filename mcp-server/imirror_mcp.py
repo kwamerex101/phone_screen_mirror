@@ -393,6 +393,20 @@ def _no_wda_on_android(what: str) -> None:
 
 def _req(method: str, path: str, body: dict | None = None,
          timeout: float = _TIMEOUT_INTERACT) -> tuple[int, dict[str, Any]]:
+    """One WDA request. With IMIRROR_AUTOWDA on a real device, a request that
+    finds WDA unreachable first tries to bring WDA up (see _autowda_revive)
+    and is then retried exactly once."""
+    try:
+        return _req_once(method, path, body, timeout)
+    except MCPToolError as e:
+        if e.error_kind != ErrorKind.UNREACHABLE or not _autowda_enabled():
+            raise
+        _autowda_revive(e)
+    return _req_once(method, path, body, timeout)
+
+
+def _req_once(method: str, path: str, body: dict | None = None,
+              timeout: float = _TIMEOUT_INTERACT) -> tuple[int, dict[str, Any]]:
     _no_wda_on_android(f"WDA request {method} {path}")
     data = json.dumps(body).encode() if body is not None else None
     # WDA uses POST for element searches even though those routes only read UI.
@@ -3095,39 +3109,62 @@ def _register_tools(server: FastMCP, target: str) -> None:
 _register_tools(mcp, TARGET)
 
 
-def _autowda_bring_up() -> None:
-    """Bring WDA up ourselves before serving, when IMIRROR_AUTOWDA is set.
+_AUTOWDA_REVIVE_INTERVAL = 20.0  # seconds between bring-up attempts
 
-    When IMIRROR_AUTOWDA is set, this server brings WDA up itself and talks
-    to it directly at the go-ios forward port, 127.0.0.1:8101, with no
-    CFNetwork relay in front of it. That relay exists only for the Swift
-    macOS app's URLSession; this Python MCP server uses plain stdlib
-    sockets/urllib, so it can talk to the forward port directly and never
-    needs a relay. IMIRROR_WDA is not consulted for the AUTOWDA endpoint:
-    the endpoint always comes from WDABringup's own default of
-    127.0.0.1:8101, not from the module-level WDA variable.
+_autowda_lock = threading.Lock()
+_autowda_state: dict[str, Any] = {"bringup": None, "last_attempt": None, "last_ok": False}
 
-    Opt-in only: the default path (no IMIRROR_AUTOWDA) is unchanged, WDA
-    stays whatever IMIRROR_WDA/the default resolved to at import time.
-    Device-only; a simulator's WDA is brought up by scripts/sim-wda-up.sh
-    instead. Runs at serve time, not import time, so importing this module
-    never spawns anything and the loopback guard above still runs first.
+
+def _autowda_enabled() -> bool:
+    return bool(os.environ.get("IMIRROR_AUTOWDA")) and not _IS_SIM and not _IS_ANDROID
+
+
+def _autowda_revive(unreachable: MCPToolError) -> None:
+    """Bring WDA up after a request found it unreachable (IMIRROR_AUTOWDA).
+
+    Returns when the caller should retry its request once; raises
+    `unreachable` (with the bring-up failure appended when bring-up ran and
+    failed) when it should not.
+
+    WDA is brought up on first use, shared by every session through a
+    detached go-ios chain that outlives this server, and brought up again if
+    it stops answering. WDABringup talks to WDA with its own HTTP, never
+    through _req, so this cannot recurse. Attempts are rate-limited to one
+    per _AUTOWDA_REVIVE_INTERVAL; a thread that waited on the lock while
+    another succeeded just retries.
+
+    The endpoint always comes from WDABringup's default of 127.0.0.1:8101,
+    straight at the go-ios forward port with no relay (the relay exists only
+    for the Swift app's URLSession); IMIRROR_WDA is not consulted.
     """
     global WDA
-    if not os.environ.get("IMIRROR_AUTOWDA") or _IS_SIM or _IS_ANDROID:
-        return
-    bringup = wda_bringup.WDABringup(
-        _ios_bin(),
-        udid=os.environ.get("IMIRROR_UDID") or None,
-        wda_ipa=os.environ.get("IMIRROR_WDA_IPA") or None,
-    )
-    try:
-        WDA = bringup.ensure_up()
-    except wda_bringup.WDABringupError as e:
-        print(f"wda_bringup: failed to bring up WebDriverAgent: {e}", file=sys.stderr)
-        raise SystemExit(1)
+    with _autowda_lock:
+        last = _autowda_state["last_attempt"]
+        if last is not None and time.monotonic() - last < _AUTOWDA_REVIVE_INTERVAL:
+            if _autowda_state["last_ok"]:
+                return
+            raise unreachable
+        if _autowda_state["bringup"] is None:
+            _autowda_state["bringup"] = wda_bringup.WDABringup(
+                _ios_bin(),
+                udid=os.environ.get("IMIRROR_UDID") or None,
+                wda_ipa=os.environ.get("IMIRROR_WDA_IPA") or None,
+                detach=True,
+                log=lambda m: print(m, file=sys.stderr),
+            )
+        try:
+            url = _autowda_state["bringup"].ensure_up()
+        except wda_bringup.WDABringupError as e:
+            _autowda_state["last_attempt"] = time.monotonic()
+            _autowda_state["last_ok"] = False
+            raise MCPToolError(f"{unreachable.human_message} WDA bring-up failed: {e}",
+                               kind=ErrorKind.UNREACHABLE) from e
+        _autowda_state["last_attempt"] = time.monotonic()
+        _autowda_state["last_ok"] = True
+        WDA = url
+        _session["id"] = None
+        _drop_conn()
 
 
 if __name__ == "__main__":
-    _autowda_bring_up()
     mcp.run()

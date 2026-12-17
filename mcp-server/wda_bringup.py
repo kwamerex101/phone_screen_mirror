@@ -4,7 +4,9 @@ Replicates, in Python, the child-process chain the iMirror macOS app runs
 itself (see Sources/iMirror/Transport.swift): a userspace RSD tunnel, an
 install of the branded WebDriverAgentRunner if it is missing, runwda, and a
 USB port forward. This lets the MCP server bring WDA up on its own, with no
-GUI app running, when a caller opts in via IMIRROR_AUTOWDA.
+GUI app running, when a caller opts in via IMIRROR_AUTOWDA. The server calls
+it lazily on first use, with detach=True: the children outlive the session,
+log to files, and are shared by every session.
 
 Every subprocess spawn goes through an injectable `popen` factory and every
 HTTP poll through an injectable `http_get`, so `WDABringup` can be exercised
@@ -14,12 +16,16 @@ test_wda_bringup.py).
 from __future__ import annotations
 
 import atexit
+import fcntl
 import json
+import os
 import signal
+import socket
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Callable
 
 # Matches Sources/iMirror/Transport.swift's WDAIdentity. The runner is
@@ -31,6 +37,10 @@ TEST_RUNNER_BUNDLE_ID = "com.local.imirror.WebDriverAgentRunner.xctrunner"
 XCTEST_CONFIG = "WebDriverAgentRunner.xctest"
 
 _POLL_INTERVAL = 0.5
+
+_STATE_DIR = Path.home() / "Library" / "Application Support" / "iMirror" / "autowda"
+DEFAULT_LOG_DIR = _STATE_DIR
+DEFAULT_LOCK_PATH = _STATE_DIR / "bringup.lock"
 
 
 class WDABringupError(RuntimeError):
@@ -51,6 +61,15 @@ def _default_http_get(url: str, timeout: float | None = None) -> tuple[int, byte
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
+
+
+def _default_port_open(port: int) -> bool:
+    """True when something accepts TCP connections on 127.0.0.1:port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return True
+    except OSError:
+        return False
 
 
 def _default_log(message: str) -> None:
@@ -77,7 +96,11 @@ class WDABringup:
                  popen: Callable[..., subprocess.Popen] = subprocess.Popen,
                  http_get: Callable[..., tuple[int, bytes]] = _default_http_get,
                  sleep: Callable[[float], None] = time.sleep,
-                 log: Callable[[str], None] = _default_log):
+                 log: Callable[[str], None] = _default_log,
+                 detach: bool = False,
+                 log_dir: str | os.PathLike | None = None,
+                 lock_path: str | os.PathLike | None = None,
+                 port_open: Callable[[int], bool] = _default_port_open):
         self._ios_bin = ios_bin
         self._udid = udid
         self._wda_ipa = wda_ipa
@@ -89,6 +112,10 @@ class WDABringup:
         self._http_get = http_get
         self._sleep = sleep
         self._log = log
+        self._detach = detach
+        self._log_dir = Path(log_dir) if log_dir else DEFAULT_LOG_DIR
+        self._lock_path = Path(lock_path) if lock_path else DEFAULT_LOCK_PATH
+        self._port_open = port_open
 
         self._children: list[subprocess.Popen] = []
         self._up = False
@@ -100,20 +127,34 @@ class WDABringup:
         """Bring WDA up if it is not already, and return its base URL.
 
         Idempotent: once up, a later call returns the same URL and spawns
-        nothing new.
+        nothing new. In detach mode every call re-checks /status instead, so
+        a WDA that died since the last call is brought up again.
+
+        A cross-process file lock serialises bring-up, so sessions that start
+        together bring WDA up once: later ones find it ready after the lock.
         """
-        if self._up:
+        if self._up and not self._detach:
             return self.base_url
 
+        with self._bringup_lock():
+            return self._ensure_up_locked(timeout)
+
+    def _ensure_up_locked(self, timeout: float) -> str:
         if self._status_ready():
             self._log(f"WDA already answering at {self.base_url}; leaving it as-is")
             self._up = True
             return self.base_url
 
+        # Reuse of a tunnel/forward that another session left running is a
+        # detach-mode behaviour: the default mode owns its whole chain.
+        reuse = self._detach
         try:
-            self._start_tunnel()
-            self._poll_until(self._tunnel_ready, timeout,
-                              "timed out waiting for the go-ios userspace tunnel to come up")
+            if reuse and self._tunnel_ready():
+                self._log("go-ios tunnel already up; reusing it")
+            else:
+                self._start_tunnel()
+                self._poll_until(self._tunnel_ready, timeout,
+                                  "timed out waiting for the go-ios userspace tunnel to come up")
 
             if not self._runner_present():
                 if not self._wda_ipa:
@@ -128,18 +169,28 @@ class WDABringup:
                         "ipa's code signature and try again.")
 
             self._start_runwda()
-            self._start_forward()
+            if reuse and self._port_open(self._host_forward_port):
+                self._log(f"port {self._host_forward_port} already forwarded; reusing it")
+            else:
+                self._start_forward()
             self._poll_until(self._status_ready, timeout,
                               "timed out waiting for WebDriverAgent to report ready")
 
-            self._register_teardown()
+            if not self._detach:
+                self._register_teardown()
         except BaseException:
             # Failed bringup must not leave a tunnel or runner behind. Only
             # handles created by this instance are eligible for cleanup.
             self.shutdown()
             raise
+        if self._detach:
+            # The children now belong to nobody: they outlive this process.
+            self._children = []
         self._up = True
         return self.base_url
+
+    def _bringup_lock(self):
+        return _FileLock(self._lock_path)
 
     def shutdown(self) -> None:
         """Terminate every long-running child process this instance started."""
@@ -160,8 +211,7 @@ class WDABringup:
 
     def _start_tunnel(self) -> None:
         args = [self._ios_bin, "tunnel", "start", "--userspace"] + self._udid_args()
-        self._log(f"starting: {' '.join(args)}")
-        self._children.append(self._popen(args))
+        self._spawn_long_running(args, "tunnel")
 
     def _tunnel_ready(self) -> bool:
         """A non-empty /tunnels list means a device tunnel actually exists,
@@ -204,14 +254,25 @@ class WDABringup:
                 f"--bundleid={RUNNER_BUNDLE_ID}",
                 f"--testrunnerbundleid={TEST_RUNNER_BUNDLE_ID}",
                 f"--xctestconfig={XCTEST_CONFIG}"] + self._udid_args()
-        self._log(f"starting: {' '.join(args)}")
-        self._children.append(self._popen(args))
+        self._spawn_long_running(args, "runwda")
 
     def _start_forward(self) -> None:
         args = [self._ios_bin, "forward",
                 str(self._host_forward_port), str(self._device_wda_port)] + self._udid_args()
+        self._spawn_long_running(args, "forward")
+
+    def _spawn_long_running(self, args: list[str], name: str) -> None:
         self._log(f"starting: {' '.join(args)}")
-        self._children.append(self._popen(args))
+        if not self._detach:
+            self._children.append(self._popen(args))
+            return
+        # Detached children outlive this process and its process group, so
+        # they must not hold the parent's stdio (an MCP server's pipes).
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        with open(self._log_dir / f"{name}.log", "ab") as log_file:
+            proc = self._popen(args, stdin=subprocess.DEVNULL, stdout=log_file,
+                               stderr=log_file, start_new_session=True)
+        self._children.append(proc)
 
     # -- status -------------------------------------------------------------
 
@@ -269,3 +330,30 @@ class WDABringup:
                 signal.signal(sig, _handler)
             except (ValueError, OSError):
                 pass
+
+
+class _FileLock:
+    """Exclusive, blocking flock on a lock file, held for the `with` body."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_FileLock":
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self._fd)
+            self._fd = None
+            raise
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
