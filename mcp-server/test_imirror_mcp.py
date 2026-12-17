@@ -377,9 +377,10 @@ def test_mutation_connection_loss_is_not_replayed(mod, monkeypatch, failure):
 def test_missing_element_does_not_replace_session(mod, wda):
     mod._session["id"] = "live"
     wda.script("/element", (404, {"value": {"error": "no such element"}}))
+    wda.script("/elements", (200, {"value": []}))
     assert mod._find_element("Loading") is None
     assert mod._session["id"] == "live"
-    assert len(wda.calls) == 1
+    assert len(wda.calls) == 2  # exact lookup, then the contains fallback
 
 
 def test_invalid_session_find_recreates_once(mod, wda):
@@ -3104,3 +3105,145 @@ def test_element_read_allowlist_does_not_replay_adjacent_mutation_routes(mod, mo
         mod._req('POST', path, {})
     assert error.value.error_kind == mod.ErrorKind.OUTCOME_UNKNOWN
     assert len(calls) == 1
+
+
+# ---- fast-sequence additions ----------------------------------------------------
+
+@pytest.mark.parametrize("step,fn_name,expected", [
+    ({"action": "open_url", "url": "myapp://x"}, "ios_open_url", {"url": "myapp://x"}),
+    ({"action": "launch_app", "bundle_id": "com.a.b"}, "ios_launch_app", {"bundle_id": "com.a.b"}),
+    ({"action": "terminate_app", "bundle_id": "com.a.b"}, "ios_terminate_app", {"bundle_id": "com.a.b"}),
+    ({"action": "activate_app", "bundle_id": "com.a.b"}, "ios_activate_app", {"bundle_id": "com.a.b"}),
+])
+def test_run_sequence_app_and_url_actions_dispatch(mod, monkeypatch, step, fn_name, expected):
+    calls = []
+    monkeypatch.setattr(mod, fn_name, lambda **kw: calls.append(kw) or "done")
+    out = json.loads(mod.ios_run_sequence([step]))
+    assert out["ok"] is True
+    assert out["steps"][0]["detail"] == "done"
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("step", [
+    {"action": "open_url"},
+    {"action": "open_url", "url": 5},
+    {"action": "launch_app"},
+    {"action": "terminate_app", "bundle_id": 1},
+    {"action": "activate_app", "bundle_id": "x", "extra": 1},
+    {"action": "screenshot", "name": "x"},
+])
+def test_run_sequence_new_actions_validate_params(mod, step):
+    with pytest.raises(mod.MCPToolError, match="step 1"):
+        mod.ios_run_sequence([step])
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+
+
+def test_run_sequence_screenshot_writes_temp_file(mod, monkeypatch):
+    monkeypatch.setattr(mod, "ios_screenshot", lambda: mod.Image(data=PNG_BYTES, format="png"))
+    out = json.loads(mod.ios_run_sequence([{"action": "screenshot"}]))
+    path = out["steps"][0]["detail"]
+    try:
+        assert path.endswith(".png")
+        with open(path, "rb") as f:
+            assert f.read() == PNG_BYTES
+    finally:
+        import shutil
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+def test_run_sequence_screenshot_uses_active_run_dir(mod, monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "ios_screenshot", lambda: mod.Image(data=PNG_BYTES, format="png"))
+    monkeypatch.setitem(mod._run, "active", True)
+    monkeypatch.setitem(mod._run, "dir", str(tmp_path))
+    path = json.loads(mod.ios_run_sequence([{"action": "screenshot"}]))["steps"][0]["detail"]
+    assert os.path.dirname(path) == str(tmp_path)
+    assert os.path.getsize(path) == len(PNG_BYTES)
+
+
+def test_poll_interval_used_by_wait_for_and_find_and_tap(mod, monkeypatch):
+    import inspect
+    assert mod._POLL_INTERVAL_S == 0.15
+    default = inspect.signature(mod.ios_find_and_tap).parameters["retry_delay_s"].default
+    assert default == mod._POLL_INTERVAL_S
+    slept = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: slept.append(s))
+    seq = [None, "e1"]
+    monkeypatch.setattr(mod, "_find_element", lambda *a, **k: seq.pop(0))
+    mod.ios_wait_for("X", timeout_s=5)
+    assert slept == [mod._POLL_INTERVAL_S]
+
+
+def _contains_setup(mod, wda, exact, contains):
+    mod._session["id"] = "live"
+    wda.script("/element", exact)
+    wda.script("/elements", contains)
+
+
+_NO_MATCH = (404, {"value": {"error": "no such element"}})
+
+
+def test_find_element_contains_single_match_is_used(mod, wda):
+    _contains_setup(mod, wda, _NO_MATCH, (200, {"value": [{"ELEMENT": "e9"}]}))
+    assert mod._find_element("Sett'ings") == "e9"
+    body = next(b for m, p, b in wda.calls if p.endswith("/elements"))
+    assert body["value"] == "label CONTAINS[c] 'Sett\\'ings' OR name CONTAINS[c] 'Sett\\'ings'"
+
+
+def test_find_element_contains_visible_only(mod, wda):
+    _contains_setup(mod, wda, _NO_MATCH, (200, {"value": [{"ELEMENT": "e9"}]}))
+    mod._find_element("Set", visible_only=True)
+    body = next(b for m, p, b in wda.calls if p.endswith("/elements"))
+    assert body["value"] == "(label CONTAINS[c] 'Set' OR name CONTAINS[c] 'Set') AND visible == 1"
+
+
+def test_find_element_contains_zero_matches(mod, wda):
+    _contains_setup(mod, wda, _NO_MATCH, (200, {"value": []}))
+    assert mod._find_element("Ghost") is None
+
+
+def test_find_element_contains_several_matches_raises_and_taps_nothing(mod, wda, monkeypatch):
+    mod._session["id"] = "live"
+    wda.script("/element", _NO_MATCH)
+    wda.script("/elements", (200, {"value": [{"ELEMENT": f"e{i}"} for i in range(7)]}))
+    for i in range(5):
+        wda.script(f"/element/e{i}/attribute/label", (200, {"value": f"Save {i}"}))
+    with pytest.raises(mod.MCPToolError, match="more specific") as ei:
+        mod.ios_find_and_tap("Save")
+    msg = str(ei.value)
+    assert "'Save 0'" in msg and "'Save 4'" in msg and "+2 more" in msg
+    assert "e5" not in msg
+    assert not any(p.endswith("/click") for _, p, _ in wda.calls)
+
+
+def test_find_element_exact_match_skips_contains_fallback(mod, wda):
+    mod._session["id"] = "live"
+    wda.script("/element", (200, {"value": {"ELEMENT": "exact"}}))
+    assert mod._find_element("Save") == "exact"
+    assert not any(p.endswith("/elements") for _, p, _ in wda.calls)
+
+
+def test_assert_not_visible_stays_exact(mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mod, "_find_element",
+                        lambda *a, **k: seen.append(k.get("fuzzy")) or None)
+    mod.ios_assert_not_visible("Error", timeout_s=1)
+    assert seen == [False]
+
+
+def test_wait_for_passes_when_text_matches_several_elements(mod, wda):
+    mod._session["id"] = "live"
+    wda.script("/element", _NO_MATCH)
+    wda.script("/elements", (200, {"value": [{"ELEMENT": "a"}, {"ELEMENT": "b"}]}))
+    mod.ios_wait_for("Welcome", timeout_s=1)
+    assert not any("/attribute/" in p for _, p, _ in wda.calls)
+
+
+def test_contains_matches_sharing_one_label_are_one_target(mod, wda):
+    mod._session["id"] = "live"
+    wda.script("/element", _NO_MATCH)
+    wda.script("/elements", (200, {"value": [{"ELEMENT": "row"}, {"ELEMENT": "text"}]}))
+    wda.script("/element/row/attribute/label", (200, {"value": "General"}))
+    wda.script("/element/text/attribute/label", (200, {"value": "General"}))
+    assert mod._find_element("genera") == "row"

@@ -210,6 +210,9 @@ def _wedged_hint() -> str:
 #              plus a blind retry would just queue a second full-tree
 #              serialization behind whatever is already stalling it.
 _TIMEOUT_PROBE = 5
+# Sleep between find/wait polls. Short because each poll is one cheap predicate
+# lookup; timeouts are unchanged.
+_POLL_INTERVAL_S = 0.15
 _TIMEOUT_INTERACT = 15
 _TIMEOUT_TREE = 60
 
@@ -656,10 +659,18 @@ def _scroll_once(direction: str, distance_pct: float, x_pct: float,
     return fx, fy, tx, ty, dist
 
 
-def _find_element(text: str, visible_only: bool = False, _retry: bool = True) -> str | None:
+def _find_element(text: str, visible_only: bool = False, _retry: bool = True,
+                  fuzzy: bool = True, ambiguous_ok: bool = False) -> str | None:
     """Return the element id of the first element whose label/name/value matches
     `text`, or None if no such element is on screen. Recreates the session once
     on a stale 404.
+
+    When the exact match finds nothing and `fuzzy` is set, a second lookup
+    tries a case-insensitive contains match on label/name via `/elements`.
+    One hit is used; several raise (see `_find_element_contains`) so the
+    caller never taps a guess. Presence checks pass `ambiguous_ok`, where
+    several hits still mean the text is on screen. Android has its own matcher (`_find_node`),
+    which stays exact.
 
     `visible_only` ANDs `visible == 1` into the predicate so only an on-screen
     match counts — WDA returns the first predicate match, which is reading
@@ -685,15 +696,69 @@ def _find_element(text: str, visible_only: bool = False, _retry: bool = True) ->
                    timeout=_TIMEOUT_PROBE)
     if _invalid_session(code, j) and _retry:
         _session["id"] = None
-        return _find_element(text, visible_only=visible_only, _retry=False)
+        return _find_element(text, visible_only=visible_only, _retry=False, fuzzy=fuzzy,
+                             ambiguous_ok=ambiguous_ok)
     value = j.get("value")
     if code == 404 and isinstance(value, dict) and value.get("error") == "no such element":
-        return None
+        return _find_element_contains(sid, text, safe, visible_only, ambiguous_ok) if fuzzy else None
     if code >= 400:
         raise MCPToolError(f"WDA error (HTTP {code}) finding {text!r}: {j}",
                            kind=ErrorKind.WDA_HTTP, code=f"WDA_HTTP_{code}")
     return (j.get("value") or {}).get("ELEMENT") or \
            (j.get("value") or {}).get("element-6066-11e4-a52e-4f735466cecf")
+
+
+def _element_id(el: Any) -> str | None:
+    if not isinstance(el, dict):
+        return None
+    return el.get("ELEMENT") or el.get("element-6066-11e4-a52e-4f735466cecf")
+
+
+def _find_element_contains(sid: str, text: str, safe: str, visible_only: bool,
+                           ambiguous_ok: bool = False) -> str | None:
+    """Fallback for `_find_element`: case-insensitive contains match on label/name.
+
+    `safe` is `text` already escaped for a predicate literal. Returns the element
+    id when exactly one element matches, None when none do, and raises a
+    NOT_FOUND error listing up to 5 candidate labels when several do, so the
+    agent can be more specific instead of tapping the wrong one.
+    """
+    predicate = f"label CONTAINS[c] '{safe}' OR name CONTAINS[c] '{safe}'"
+    if visible_only:
+        predicate = f"({predicate}) AND visible == 1"
+    code, j = _req("POST", f"/session/{sid}/elements",
+                   {"using": "predicate string", "value": predicate},
+                   timeout=_TIMEOUT_PROBE)
+    if code >= 400:
+        raise MCPToolError(f"WDA error (HTTP {code}) finding {text!r}: {j}",
+                           kind=ErrorKind.WDA_HTTP, code=f"WDA_HTTP_{code}")
+    ids = [eid for eid in map(_element_id, j.get("value") or []) if eid]
+    if not ids:
+        return None
+    if len(ids) == 1 or ambiguous_ok:
+        return ids[0]
+    labels = []
+    for eid in ids[:5]:
+        label = None
+        for attr in ("label", "name"):
+            try:
+                _, a = _req("GET", f"/session/{sid}/element/{eid}/attribute/{attr}",
+                            timeout=_TIMEOUT_PROBE)
+            except MCPToolError:
+                continue
+            label = a.get("value")
+            if label:
+                break
+        labels.append(label or eid)
+    # A row and the text inside it often carry the same label: one target, not a guess.
+    if len(ids) <= 5 and len({str(label).casefold() for label in labels}) == 1:
+        return ids[0]
+    shown = list(dict.fromkeys(labels))
+    more = f" (+{len(ids) - 5} more)" if len(ids) > 5 else ""
+    raise MCPToolError(
+        f"{len(ids)} elements contain {text!r}, so nothing was tapped: "
+        f"{', '.join(map(repr, shown))}{more}. Use a more specific label.",
+        kind=ErrorKind.NOT_FOUND)
 
 
 def _find_node(tree: dict[str, Any], text: str, visible_only: bool) -> dict[str, Any] | None:
@@ -721,7 +786,8 @@ def _tap_node(node: dict[str, Any]) -> None:
     _android_call(lambda: _android().tap(x + w / 2.0, y + h / 2.0))
 
 
-def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str | None, MCPToolError | None]:
+def _find_element_or_timeout(text: str, visible_only: bool = False, fuzzy: bool = True,
+                             ambiguous_ok: bool = False) -> tuple[str | None, MCPToolError | None]:
     """Call `_find_element`, catching a timeout-class failure so poll loops can
     treat a slow-but-not-wedged lookup as a transient miss instead of
     aborting their whole retry/timeout budget after one attempt.
@@ -743,7 +809,8 @@ def _find_element_or_timeout(text: str, visible_only: bool = False) -> tuple[str
         if _IS_ANDROID:
             # No element ids on Android: the "element" is the matching tree node.
             return _find_node(_fetch_source_tree(), text, visible_only), None
-        return _find_element(text, visible_only=visible_only), None
+        return _find_element(text, visible_only=visible_only, fuzzy=fuzzy,
+                             ambiguous_ok=ambiguous_ok), None
     except MCPToolError as e:
         if e.error_kind in (ErrorKind.WEDGED, ErrorKind.TIMEOUT):
             return None, e
@@ -1580,7 +1647,7 @@ def ios_scroll_to(text: str, direction: str = "down", max_swipes: int = 10,
     any_clean = False
     last_timeout_err: MCPToolError | None = None
     for n in range(cap + 1):
-        eid, err = _find_element_or_timeout(text)
+        eid, err = _find_element_or_timeout(text, ambiguous_ok=True)
         if err is not None:
             last_timeout_err = err
         else:
@@ -1651,7 +1718,7 @@ def ios_press_button(name: str = "home") -> str:
 
 
 @_recorded
-def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = 0.5) -> str:
+def ios_find_and_tap(text: str, retries: int = 0, retry_delay_s: float = _POLL_INTERVAL_S) -> str:
     """Find an on-screen element by its visible label/name and tap it.
 
     Convenience for tapping by text instead of pixel coordinates (e.g. a button
@@ -1705,7 +1772,7 @@ def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
     last_timeout_err: MCPToolError | None = None
     while True:
         attempts += 1
-        eid, err = _find_element_or_timeout(text, visible_only=True)
+        eid, err = _find_element_or_timeout(text, visible_only=True, ambiguous_ok=True)
         if err is not None:
             last_timeout_err = err
         else:
@@ -1719,7 +1786,7 @@ def ios_wait_for(text: str, timeout_s: float = 10.0) -> str:
             raise MCPToolError(
                 f"'{text}' did not appear within {timeout_s}s.\n"
                 f"{_wait_for_timeout_snapshot()}", kind=ErrorKind.NOT_FOUND)
-        time.sleep(0.5)
+        time.sleep(_POLL_INTERVAL_S)
 
 
 def _wait_for_timeout_snapshot() -> str:
@@ -2350,7 +2417,7 @@ def ios_assert_visible(text: str, timeout_s: float = 5.0) -> str:
     last_timeout_err: MCPToolError | None = None
     while True:
         attempts += 1
-        eid, err = _find_element_or_timeout(text)
+        eid, err = _find_element_or_timeout(text, ambiguous_ok=True)
         if err is not None:
             last_timeout_err = err
         else:
@@ -2380,7 +2447,7 @@ def ios_assert_not_visible(text: str, timeout_s: float = 3.0) -> str:
     last_timeout_err: MCPToolError | None = None
     while True:
         attempts += 1
-        eid, err = _find_element_or_timeout(text)
+        eid, err = _find_element_or_timeout(text, fuzzy=False)
         if err is not None:
             last_timeout_err = err
         else:
@@ -2458,7 +2525,51 @@ _SEQ_ACTIONS: dict[str, dict[str, Any]] = {
         "required": {"text": (str,)},
         "optional": {"timeout_s": (int, float)},
     },
+    "open_url": {
+        "fn": lambda **kw: ios_open_url(**kw),
+        "required": {"url": (str,)},
+        "optional": {},
+    },
+    "launch_app": {
+        "fn": lambda **kw: ios_launch_app(**kw),
+        "required": {"bundle_id": (str,)},
+        "optional": {},
+    },
+    "terminate_app": {
+        "fn": lambda **kw: ios_terminate_app(**kw),
+        "required": {"bundle_id": (str,)},
+        "optional": {},
+    },
+    "activate_app": {
+        "fn": lambda **kw: ios_activate_app(**kw),
+        "required": {"bundle_id": (str,)},
+        "optional": {},
+    },
+    "screenshot": {
+        "fn": lambda **kw: _seq_screenshot(**kw),
+        "required": {},
+        "optional": {},
+    },
 }
+
+
+def _seq_screenshot() -> str:
+    """Sequence step: capture the screen and return the saved file's path.
+
+    A sequence returns text, so the image goes to disk: into the active run's
+    directory while a run records, else a fresh temp directory. Goes through
+    `ios_screenshot` so Android, simulator and device targets all work.
+    """
+    data = ios_screenshot().data
+    _, ext = _img_kind(data)
+    if _run["active"] and _run.get("dir"):
+        directory = _run["dir"]
+    else:
+        directory = tempfile.mkdtemp(prefix="imirror-seq-")
+    fd, path = tempfile.mkstemp(prefix="seq-", suffix=ext, dir=directory)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
 
 
 def _validate_seq_step(i: int, step: Any) -> None:
@@ -2506,7 +2617,9 @@ def ios_run_sequence(steps: list[dict]) -> str:
     settle_ms); type (text); press_button (optional name); find_and_tap (text,
     optional retries/retry_delay_s); wait_for (text, optional timeout_s);
     assert_visible (text, optional timeout_s); assert_not_visible (text,
-    optional timeout_s). Each action dispatches straight to the matching
+    optional timeout_s); open_url (url); launch_app / terminate_app /
+    activate_app (bundle_id); screenshot (no params; saves the image to a file
+    and returns its path, since a sequence returns text). Each action dispatches straight to the matching
     ios_* tool, so a step behaves exactly like calling that tool on its own —
     including its own recording when a run is active. This tool never records
     or screenshots on top of that; it only reports the per-step outcome.
