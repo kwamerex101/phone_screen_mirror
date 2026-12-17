@@ -7,8 +7,12 @@ runwda -> forward -> /status poll) is exercised in isolation.
 from __future__ import annotations
 
 import json
+import signal
+import subprocess
 
 import pytest
+
+import wda_bringup
 
 from wda_bringup import (
     RUNNER_BUNDLE_ID,
@@ -17,6 +21,13 @@ from wda_bringup import (
     WDABringup,
     WDABringupError,
 )
+
+@pytest.fixture(autouse=True)
+def _tmp_state_dir(tmp_path, monkeypatch):
+    """Keep the default lock/log locations out of the real home directory."""
+    monkeypatch.setattr(wda_bringup, "DEFAULT_LOCK_PATH", tmp_path / "default" / "bringup.lock")
+    monkeypatch.setattr(wda_bringup, "DEFAULT_LOG_DIR", tmp_path / "default")
+
 
 IOS_BIN = "/path/to/ios"
 BASE_URL = "http://127.0.0.1:8101"
@@ -390,3 +401,188 @@ def test_failed_startup_rolls_back_only_owned_children():
     assert tunnel.terminated
     assert bringup._children == []
     assert all(args[0] != 'pkill' for args in popen.argvs)
+
+
+# ---- detach mode, reuse and cross-process lock ---------------------------
+
+def _detach_bringup(tmp_path, popen, http_get, **kwargs):
+    kwargs.setdefault("detach", True)
+    kwargs.setdefault("log_dir", tmp_path / "logs")
+    kwargs.setdefault("lock_path", tmp_path / "lock" / "bringup.lock")
+    kwargs.setdefault("port_open", lambda port: False)
+    return _make_bringup(popen, http_get, FakeClock(), **kwargs)
+
+
+def _ready_chain_http():
+    http_get = ScriptedHttpGet()
+    http_get.set_sequence(f"{BASE_URL}/status", [
+        (200, _status_body(False)),
+        (200, _status_body(True)),
+    ])
+    http_get.set(f"{TUNNEL_AGENT}/tunnels", 200, _tunnels_body("abc123"))
+    return http_get
+
+
+def _no_teardown(monkeypatch):
+    registered = []
+    monkeypatch.setattr(wda_bringup.atexit, "register", lambda *a: registered.append(a))
+    monkeypatch.setattr(wda_bringup.signal, "signal", lambda *a: registered.append(a))
+    return registered
+
+
+def test_detach_spawns_new_session_with_file_backed_stdio_and_no_teardown(
+        tmp_path, monkeypatch):
+    registered = _no_teardown(monkeypatch)
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(True))
+    bringup = _detach_bringup(tmp_path, popen, _ready_chain_http(), udid="abc123")
+    # Tunnel is not up when we start, so it gets spawned.
+    tunnels = [(200, _tunnels_body()), (200, _tunnels_body("abc123"))]
+    bringup._http_get.set_sequence(f"{TUNNEL_AGENT}/tunnels", tunnels)
+
+    assert bringup.ensure_up(timeout=10) == BASE_URL
+
+    long_running = [p for p in popen.spawned if p.args[1] in ("tunnel", "runwda", "forward")]
+    assert [p.args[1] for p in long_running] == ["tunnel", "runwda", "forward"]
+    for proc in long_running:
+        assert proc.kwargs["start_new_session"] is True
+        assert proc.kwargs["stdin"] == subprocess.DEVNULL
+        assert proc.kwargs["stdout"].name.endswith(f"{proc.args[1]}.log")
+        assert proc.kwargs["stderr"] is proc.kwargs["stdout"]
+    assert sorted(p.name for p in (tmp_path / "logs").iterdir()) == [
+        "forward.log", "runwda.log", "tunnel.log"]
+    assert registered == []
+    assert bringup._children == []
+
+
+def test_default_mode_still_registers_teardown(monkeypatch):
+    registered = _no_teardown(monkeypatch)
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(True))
+    bringup = _make_bringup(popen, _ready_chain_http(), FakeClock(), udid="abc123")
+
+    bringup.ensure_up(timeout=10)
+
+    assert any(a and a[0] == bringup.shutdown for a in registered)
+    assert {a[0] for a in registered if a and a[0] in (signal.SIGTERM, signal.SIGINT)}
+    long_running = [p for p in popen.spawned if p.args[1] in ("tunnel", "runwda", "forward")]
+    assert all("start_new_session" not in p.kwargs for p in long_running)
+
+
+def test_detach_skips_tunnel_when_already_ready(tmp_path):
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(True))
+    bringup = _detach_bringup(tmp_path, popen, _ready_chain_http(), udid="abc123")
+
+    bringup.ensure_up(timeout=10)
+
+    subcommands = [a[1] for a in popen.argvs]
+    assert "tunnel" not in subcommands
+    assert subcommands == ["apps", "runwda", "forward"]
+
+
+def test_detach_skips_forward_when_port_already_open(tmp_path):
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(True))
+    probed = []
+
+    def port_open(port):
+        probed.append(port)
+        return True
+
+    bringup = _detach_bringup(tmp_path, popen, _ready_chain_http(), udid="abc123",
+                              port_open=port_open)
+    bringup.ensure_up(timeout=10)
+
+    assert probed == [8101]
+    assert "forward" not in [a[1] for a in popen.argvs]
+    assert "runwda" in [a[1] for a in popen.argvs]
+
+
+def test_detach_rechecks_status_each_call_so_a_dead_wda_is_revived(tmp_path):
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(True))
+    http_get = ScriptedHttpGet()
+    http_get.set_sequence(f"{BASE_URL}/status", [
+        (200, _status_body(False)), (200, _status_body(True)),   # first bring-up
+        (200, _status_body(False)), (200, _status_body(True)),   # WDA died, again
+    ])
+    http_get.set(f"{TUNNEL_AGENT}/tunnels", 200, _tunnels_body("abc123"))
+    bringup = _detach_bringup(tmp_path, popen, http_get, udid="abc123")
+
+    bringup.ensure_up(timeout=10)
+    first = len(popen.spawned)
+    bringup.ensure_up(timeout=10)
+
+    assert len(popen.spawned) > first
+
+
+def test_status_is_rechecked_after_taking_the_lock(tmp_path):
+    popen = FakePopen()
+    http_get = ScriptedHttpGet()
+    http_get.set(f"{BASE_URL}/status", 200, _status_body(True))
+    events = []
+
+    class RecordingLock:
+        def __enter__(self):
+            events.append("lock")
+
+        def __exit__(self, *exc):
+            events.append("unlock")
+
+    bringup = _detach_bringup(tmp_path, popen, http_get, udid="abc123")
+    bringup._bringup_lock = lambda: RecordingLock()
+    real_get = http_get.__call__
+    bringup._http_get = lambda url, timeout=None: (events.append("get"), real_get(url, timeout))[1]
+
+    assert bringup.ensure_up(timeout=10) == BASE_URL
+
+    assert events[:2] == ["lock", "get"]
+    assert events[-1] == "unlock"
+    assert popen.spawned == []
+
+
+def test_lock_file_is_created_and_exclusive(tmp_path):
+    import fcntl
+    lock_path = tmp_path / "nested" / "bringup.lock"
+    http_get = ScriptedHttpGet()
+    http_get.set(f"{BASE_URL}/status", 200, _status_body(True))
+    seen = {}
+
+    def get(url, timeout=None):
+        fd = open(lock_path, "rb")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen["contended"] = False
+        except BlockingIOError:
+            seen["contended"] = True
+        finally:
+            fd.close()
+        return http_get(url, timeout)
+
+    bringup = _detach_bringup(tmp_path, FakePopen(), get, lock_path=lock_path)
+    bringup.ensure_up(timeout=10)
+
+    assert seen["contended"] is True      # held during the bring-up
+    fd = open(lock_path, "rb")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released afterwards
+    fd.close()
+
+
+def test_detach_failed_bringup_terminates_children_it_spawned(tmp_path):
+    popen = FakePopen()
+    popen.script((IOS_BIN, "apps"), 0, _apps_list_output(False))
+    http_get = ScriptedHttpGet()
+    http_get.set(f"{BASE_URL}/status", 200, _status_body(False))
+    http_get.set(f"{TUNNEL_AGENT}/tunnels", 200, _tunnels_body("abc123"))
+    # Tunnel not ready at first so this call spawns it, then it comes up.
+    http_get.set_sequence(f"{TUNNEL_AGENT}/tunnels", [
+        (200, _tunnels_body()), (200, _tunnels_body("abc123"))])
+    bringup = _detach_bringup(tmp_path, popen, http_get, udid="abc123")
+
+    with pytest.raises(WDABringupError, match="not installed"):
+        bringup.ensure_up(timeout=2)
+
+    tunnel = next(p for p in popen.spawned if p.args[1] == "tunnel")
+    assert tunnel.terminated
+    assert bringup._children == []

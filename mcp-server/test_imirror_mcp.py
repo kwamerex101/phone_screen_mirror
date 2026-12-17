@@ -3247,3 +3247,165 @@ def test_contains_matches_sharing_one_label_are_one_target(mod, wda):
     wda.script("/element/row/attribute/label", (200, {"value": "General"}))
     wda.script("/element/text/attribute/label", (200, {"value": "General"}))
     assert mod._find_element("genera") == "row"
+
+
+# ---- IMIRROR_AUTOWDA: lazy, self-healing bring-up -------------------------------
+
+class FakeBringup:
+    """Stands in for wda_bringup.WDABringup; never touches a phone."""
+
+    instances: list = []
+
+    def __init__(self, ios_bin, **kwargs):
+        self.kwargs = kwargs
+        self.ensure_calls = 0
+        self.error = None
+        FakeBringup.instances.append(self)
+
+    def ensure_up(self, timeout=60.0):
+        self.ensure_calls += 1
+        if self.error:
+            raise self.error
+        return "http://127.0.0.1:8101"
+
+
+@pytest.fixture()
+def autowda(mod, monkeypatch):
+    """`mod` with AUTOWDA on, a fake bring-up, and the real _req_once driven by
+    a scripted `_http`."""
+    FakeBringup.instances = []
+    monkeypatch.setenv("IMIRROR_AUTOWDA", "1")
+    monkeypatch.setattr(mod.wda_bringup, "WDABringup", FakeBringup)
+    monkeypatch.setattr(mod, "_ios_bin", lambda: "ios")
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    mod._clock = clock
+    return mod
+
+
+def _script_http(mod, monkeypatch, replies):
+    calls = []
+
+    def fake(method, path, data, timeout):
+        calls.append(mod.WDA)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(mod, "_http", fake)
+    return calls
+
+
+def test_autowda_unreachable_revives_once_and_retries(autowda, monkeypatch):
+    mod = autowda
+    mod._session["id"] = "stale"
+    calls = _script_http(mod, monkeypatch,
+                         [ConnectionRefusedError("nope"), (200, b'{"ok": true}')])
+
+    assert mod._req("GET", "/status") == (200, {"ok": True})
+
+    (bringup,) = FakeBringup.instances
+    assert bringup.ensure_calls == 1
+    assert bringup.kwargs["detach"] is True
+    assert calls == ["http://127.0.0.1:8100", "http://127.0.0.1:8101"]
+    assert mod.WDA == "http://127.0.0.1:8101"
+    assert mod._session["id"] is None
+
+
+def test_autowda_second_unreachable_within_window_does_not_revive_again(autowda, monkeypatch):
+    mod = autowda
+    _script_http(mod, monkeypatch, [
+        ConnectionRefusedError("a"), ConnectionRefusedError("b"),   # revive, retry fails
+        ConnectionRefusedError("c"), ConnectionRefusedError("d"),   # no new bring-up
+    ])
+    with pytest.raises(mod.MCPToolError) as first:
+        mod._req("GET", "/status")
+    assert first.value.error_kind == mod.ErrorKind.UNREACHABLE
+    with pytest.raises(mod.MCPToolError) as second:
+        mod._req("GET", "/status")
+    assert second.value.error_kind == mod.ErrorKind.UNREACHABLE
+    assert FakeBringup.instances[0].ensure_calls == 1
+
+
+def test_autowda_revives_again_after_the_window(autowda, monkeypatch):
+    mod = autowda
+    _script_http(mod, monkeypatch, [
+        ConnectionRefusedError("a"), (200, b"{}"),
+        ConnectionRefusedError("b"), (200, b"{}"),
+    ])
+    mod._req("GET", "/status")
+    mod._clock["t"] += mod._AUTOWDA_REVIVE_INTERVAL + 1
+    mod._req("GET", "/status")
+    assert len(FakeBringup.instances) == 1          # built once
+    assert FakeBringup.instances[0].ensure_calls == 2
+
+
+def test_autowda_http_error_from_live_wda_does_not_revive(autowda, monkeypatch):
+    mod = autowda
+    _script_http(mod, monkeypatch, [(500, b'{"error": "boom"}')])
+    status, body = mod._req("GET", "/status")
+    assert status == 500
+    assert FakeBringup.instances == []
+
+
+def test_autowda_timeout_on_live_wda_does_not_revive(autowda, monkeypatch):
+    import socket
+    mod = autowda
+    _script_http(mod, monkeypatch, [socket.timeout("slow")])
+    with pytest.raises(mod.MCPToolError) as exc:
+        mod._req("GET", "/source", timeout=1)
+    assert exc.value.error_kind == mod.ErrorKind.WEDGED
+    assert FakeBringup.instances == []
+
+
+def test_autowda_unset_leaves_unreachable_error_unchanged(mod, monkeypatch):
+    monkeypatch.delenv("IMIRROR_AUTOWDA", raising=False)
+    monkeypatch.setattr(mod.wda_bringup, "WDABringup", FakeBringup)
+    FakeBringup.instances = []
+    _script_http(mod, monkeypatch, [ConnectionRefusedError("nope")])
+    with pytest.raises(RuntimeError, match="Cannot reach WDA"):
+        mod._req("GET", "/status")
+    assert FakeBringup.instances == []
+
+
+def test_autowda_bringup_failure_reason_is_appended(autowda, monkeypatch):
+    mod = autowda
+    _script_http(mod, monkeypatch, [ConnectionRefusedError("nope")])
+    original_ensure = FakeBringup.ensure_up
+
+    def failing(self, timeout=60.0):
+        self.ensure_calls += 1
+        raise mod.wda_bringup.WDABringupError("WebDriverAgentRunner is not installed")
+
+    monkeypatch.setattr(FakeBringup, "ensure_up", failing)
+    with pytest.raises(mod.MCPToolError, match="Cannot reach WDA") as exc:
+        mod._req("GET", "/status")
+    assert exc.value.error_kind == mod.ErrorKind.UNREACHABLE
+    assert "WebDriverAgentRunner is not installed" in str(exc.value)
+    assert mod.WDA == "http://127.0.0.1:8100"
+    monkeypatch.setattr(FakeBringup, "ensure_up", original_ensure)
+
+
+def test_autowda_ignored_for_simulator_target(sim_mod, monkeypatch):
+    monkeypatch.setenv("IMIRROR_AUTOWDA", "1")
+    monkeypatch.setattr(sim_mod.wda_bringup, "WDABringup", FakeBringup)
+    FakeBringup.instances = []
+    _script_http(sim_mod, monkeypatch, [ConnectionRefusedError("nope")])
+    with pytest.raises(RuntimeError, match="Cannot reach WDA"):
+        sim_mod._req("GET", "/status")
+    assert FakeBringup.instances == []
+
+
+def test_importing_with_autowda_set_does_not_bring_up(monkeypatch):
+    FakeBringup.instances = []
+    monkeypatch.setenv("IMIRROR_AUTOWDA", "1")
+    monkeypatch.setenv("IMIRROR_WDA", "http://127.0.0.1:8100")
+    monkeypatch.delenv("IMIRROR_TARGET", raising=False)
+    import wda_bringup
+    monkeypatch.setattr(wda_bringup, "WDABringup", FakeBringup)
+    sys.modules.pop("imirror_mcp", None)
+    m = importlib.import_module("imirror_mcp")
+    assert FakeBringup.instances == []
+    assert m.WDA == "http://127.0.0.1:8100"
+    assert not hasattr(m, "_autowda_bring_up")

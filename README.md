@@ -323,9 +323,12 @@ the green dot before driving the phone. See
 walkthrough.
 
 **Headless automation.** The MCP server can also bring WebDriverAgent up on its
-own, without the Mac app: set `IMIRROR_AUTOWDA=1` and it runs the same go-ios
-tunnel / runwda / forward chain and talks to WDA directly. Useful for driving
-the phone from an agent without launching the GUI.
+own, without the Mac app: set `IMIRROR_AUTOWDA=1`. WDA is brought up on first
+use (the server itself starts instantly, phone or no phone) through the same
+go-ios tunnel / runwda / forward chain, and the server then talks to WDA
+directly. It is shared by all agent sessions, left running when a session
+ends, and restarted if it stops answering. Child logs go to
+`~/Library/Application Support/iMirror/autowda/`.
 
 **iOS Simulator (optional).** No phone handy, or testing a simulator build?
 **Settings (⚙) → iOS Simulator** lists your iOS simulators (iPhone and iPad; watchOS
